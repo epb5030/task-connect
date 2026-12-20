@@ -33,8 +33,9 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           OP_VAULT: ${{ vars.OP_VAULT }}
           OP_ITEM: ${{ vars.OP_ITEM }}
-      # Loaded values are masked in the log (shown as ***). Never echo them.
-      - name: Load settings from 1Password
+      # Required settings: the step fails if a field is missing. Loaded values are
+      # masked in the log (shown as ***). Never echo them.
+      - name: Load required settings from 1Password
         if: steps.guard.outputs.skip != 'true'
         uses: 1password/load-secrets-action@v5
         with:
@@ -43,42 +44,50 @@ jobs:
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           OPENPROJECT_URL: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_URL
           OPENPROJECT_API_KEY: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_API_KEY
-          HABITICA_USER_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_USER_ID
-          HABITICA_API_TOKEN: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_API_TOKEN
-          GOOGLE_CLIENT_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_CLIENT_ID
-          GOOGLE_CLIENT_SECRET: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_CLIENT_SECRET
-          GOOGLE_REFRESH_TOKEN: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_REFRESH_TOKEN
-          TS_OAUTH_CLIENT_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_CLIENT_ID
-          TS_OAUTH_SECRET: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_SECRET
-          OPENPROJECT_FILTERS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_FILTERS
-          OPENPROJECT_DONE_STATUS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_DONE_STATUS
-          LOG_TASK_TITLES: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/LOG_TASK_TITLES
-          OPENPROJECT_PROJECT: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_PROJECT
-          GOOGLE_TASKLIST: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/GOOGLE_TASKLIST
+      - name: Install 1Password CLI
+        if: steps.guard.outputs.skip != 'true'
+        uses: 1password/install-cli-action@v4
+      # Optional settings: loaded when the item has the field, skipped when it doesn't.
+      # A value that is empty or starts with "LEAVE_" also counts as not set. Fields are
+      # matched by label, in any section (e.g. "variables").
+      - name: Load optional settings from 1Password
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT: ${{ vars.OP_VAULT }}
+          OP_ITEM: ${{ vars.OP_ITEM }}
+        run: |
+          set -euo pipefail
+          item_json=$(op item get "$OP_ITEM" --vault "$OP_VAULT" --reveal --format json)
+          loaded=()
+          for name in HABITICA_USER_ID HABITICA_API_TOKEN \
+                      GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST \
+                      TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
+                      OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES; do
+            value=$(jq -r --arg n "$name" \
+              '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
+            case "$value" in ""|LEAVE_*) continue ;; esac
+            # Mask every line of the value before it can reach the log.
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+            done <<<"$value"
+            delimiter="EOF_$(openssl rand -hex 16)"
+            { echo "$name<<$delimiter"; echo "$value"; echo "$delimiter"; } >> "$GITHUB_ENV"
+            loaded+=("$name")
+          done
+          echo "Optional settings found: ${loaded[*]:-none}"
       - name: Apply setting defaults
         if: steps.guard.outputs.skip != 'true'
         run: |
-          # 1Password drops empty fields, so an optional field holds a placeholder
-          # starting with "LEAVE_" (e.g. LEAVE_EMPTY_WHEN_USING_FILTERS) to mean "not set".
-          # (The app ignores LEAVE_ values too; clearing them here also drives the
-          # Tailscale condition below.)
-          for name in OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS \
-                      LOG_TASK_TITLES TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
-                      HABITICA_USER_ID HABITICA_API_TOKEN GOOGLE_CLIENT_ID \
-                      GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST; do
-            case "${!name}" in
-              LEAVE_*) echo "$name=" >> "$GITHUB_ENV"; printf -v "$name" '%s' "" ;;
-            esac
-          done
-          if [ -z "$OPENPROJECT_DONE_STATUS" ]; then
+          if [ -z "${OPENPROJECT_DONE_STATUS:-}" ]; then
             echo "OPENPROJECT_DONE_STATUS=Closed" >> "$GITHUB_ENV"
           fi
           # Run logs of a public repository are public: keep task titles out of them.
-          if [ -z "$LOG_TASK_TITLES" ]; then
+          if [ -z "${LOG_TASK_TITLES:-}" ]; then
             echo "LOG_TASK_TITLES=false" >> "$GITHUB_ENV"
           fi
       # Optional: join your tailnet for this job when OpenProject is not on the public
-      # internet. Runs unless TS_OAUTH_CLIENT_ID is empty or a LEAVE_ placeholder. Needs a
+      # internet. Runs when the 1Password item has a TS_OAUTH_CLIENT_ID value. Needs a
       # Tailscale OAuth client (scope auth_keys, tag tag:ci); the ephemeral node is
       # removed when the job ends.
       - name: Connect to Tailscale

@@ -118,27 +118,27 @@ The workflow reads its settings from one 1Password item through a
    - secret `OP_SERVICE_ACCOUNT_TOKEN`: the service account token
    - variable `OP_VAULT`: the vault name
    - variable `OP_ITEM`: the item name or ID
-3. Give the item these fields. Labels must match exactly, and every field must exist and
-   have a value (the load step fails on a missing one, and 1Password drops empty fields).
-   For an optional setting you don't use, enter a placeholder starting with `LEAVE_`, such
-   as `LEAVE_EMPTY`; the workflow treats it as not set.
+3. Give the item these fields, with labels exactly as shown. Only the two **required**
+   fields must exist; add the optional ones you use and leave out the rest. (A value
+   starting with `LEAVE_`, such as `LEAVE_EMPTY`, also counts as not set.) You need at
+   least one app: both Habitica fields, and/or all three Google fields.
 
    | Field | Section | Value |
    |---|---|---|
-   | `OPENPROJECT_URL` | *(none)* | OpenProject address (the tailnet address when using Tailscale) |
-   | `OPENPROJECT_API_KEY` | *(none)* | OpenProject API token |
-   | `HABITICA_USER_ID` | *(none)* | Habitica User ID, or `LEAVE_…` if you don't use Habitica |
-   | `HABITICA_API_TOKEN` | *(none)* | Habitica API Token, or `LEAVE_…` |
-   | `GOOGLE_CLIENT_ID` | *(none)* | Google OAuth client ID, or `LEAVE_…` if you don't use Google Tasks |
-   | `GOOGLE_CLIENT_SECRET` | *(none)* | Google OAuth client secret, or `LEAVE_…` |
-   | `GOOGLE_REFRESH_TOKEN` | *(none)* | From `task-connect google-auth`, or `LEAVE_…` |
-   | `TS_OAUTH_CLIENT_ID` | *(none)* | Tailscale OAuth client ID, or `LEAVE_…` to skip Tailscale |
-   | `TS_OAUTH_SECRET` | *(none)* | Tailscale OAuth client secret, or `LEAVE_…` |
-   | `OPENPROJECT_FILTERS` | `variables` | Filter JSON (see *Settings*), or `LEAVE_…` for the default |
-   | `OPENPROJECT_DONE_STATUS` | `variables` | Done status, or `LEAVE_…` for `Closed` |
-   | `LOG_TASK_TITLES` | `variables` | `true`/`false`, or `LEAVE_…` for `false` |
-   | `OPENPROJECT_PROJECT` | `variables` | One project, or `LEAVE_…` for none (e.g. when using filters) |
-   | `GOOGLE_TASKLIST` | `variables` | Google task list name, or `LEAVE_…` for `OpenProject` |
+   | `OPENPROJECT_URL` | *(none)* | **Required.** OpenProject address (the tailnet address when using Tailscale) |
+   | `OPENPROJECT_API_KEY` | *(none)* | **Required.** OpenProject API token |
+   | `HABITICA_USER_ID` | *(none)* | Habitica User ID |
+   | `HABITICA_API_TOKEN` | *(none)* | Habitica API Token |
+   | `GOOGLE_CLIENT_ID` | *(none)* | Google OAuth client ID |
+   | `GOOGLE_CLIENT_SECRET` | *(none)* | Google OAuth client secret |
+   | `GOOGLE_REFRESH_TOKEN` | *(none)* | From `task-connect google-auth` |
+   | `TS_OAUTH_CLIENT_ID` | *(none)* | Tailscale OAuth client ID; without it, Tailscale is skipped |
+   | `TS_OAUTH_SECRET` | *(none)* | Tailscale OAuth client secret |
+   | `OPENPROJECT_FILTERS` | `variables` | Filter JSON (see *Settings*); default: assigned to me, open |
+   | `OPENPROJECT_DONE_STATUS` | `variables` | Done status; default `Closed` |
+   | `LOG_TASK_TITLES` | `variables` | `true`/`false`; default `false` |
+   | `OPENPROJECT_PROJECT` | `variables` | One project; default: all projects |
+   | `GOOGLE_TASKLIST` | `variables` | Google task list name; default `OpenProject` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
