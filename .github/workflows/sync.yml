@@ -18,38 +18,67 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      OPENPROJECT_URL: ${{ secrets.OPENPROJECT_URL }}
-      OPENPROJECT_API_KEY: ${{ secrets.OPENPROJECT_API_KEY }}
-      HABITICA_USER_ID: ${{ secrets.HABITICA_USER_ID }}
-      HABITICA_API_TOKEN: ${{ secrets.HABITICA_API_TOKEN }}
-      OPENPROJECT_PROJECT: ${{ vars.OPENPROJECT_PROJECT }}
-      OPENPROJECT_FILTERS: ${{ vars.OPENPROJECT_FILTERS }}
-      OPENPROJECT_DONE_STATUS: ${{ vars.OPENPROJECT_DONE_STATUS || 'Closed' }}
-      # Run logs of a public repository are public: keep task titles out of them.
-      LOG_TASK_TITLES: ${{ vars.LOG_TASK_TITLES || 'false' }}
     steps:
-      - name: Skip when secrets are not configured
+      # Every setting is loaded from 1Password at runtime (see README > Run it
+      # automatically). GitHub stores only the service account token, plus the vault
+      # and item names as repository variables.
+      - name: Skip when 1Password is not configured
         id: guard
         run: |
-          if [ -z "$OPENPROJECT_URL" ] || [ -z "$HABITICA_API_TOKEN" ]; then
-            echo "Secrets not set; skipping. See README > Run it automatically."
+          if [ -z "$OP_SERVICE_ACCOUNT_TOKEN" ] || [ -z "$OP_VAULT" ] || [ -z "$OP_ITEM" ]; then
+            echo "OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT or OP_ITEM not set; skipping. See README > Run it automatically."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-          if [ -n "$TS_OAUTH_CLIENT_ID" ]; then
-            echo "tailscale=true" >> "$GITHUB_OUTPUT"
-          fi
         env:
-          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT: ${{ vars.OP_VAULT }}
+          OP_ITEM: ${{ vars.OP_ITEM }}
+      # Loaded values are masked in the log (shown as ***). Never echo them.
+      - name: Load settings from 1Password
+        if: steps.guard.outputs.skip != 'true'
+        uses: 1password/load-secrets-action@v5
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OPENPROJECT_URL: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_URL
+          OPENPROJECT_API_KEY: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_API_KEY
+          HABITICA_USER_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_USER_ID
+          HABITICA_API_TOKEN: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_API_TOKEN
+          TS_OAUTH_CLIENT_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_CLIENT_ID
+          TS_OAUTH_SECRET: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_SECRET
+          OPENPROJECT_FILTERS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_FILTERS
+          OPENPROJECT_DONE_STATUS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_DONE_STATUS
+          LOG_TASK_TITLES: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/LOG_TASK_TITLES
+          OPENPROJECT_PROJECT: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_PROJECT
+      - name: Apply setting defaults
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          # 1Password drops empty fields, so an optional field holds a placeholder
+          # starting with "LEAVE_" (e.g. LEAVE_EMPTY_WHEN_USING_FILTERS) to mean "not set".
+          for name in OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS \
+                      LOG_TASK_TITLES TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET; do
+            case "${!name}" in
+              LEAVE_*) echo "$name=" >> "$GITHUB_ENV"; printf -v "$name" '%s' "" ;;
+            esac
+          done
+          if [ -z "$OPENPROJECT_DONE_STATUS" ]; then
+            echo "OPENPROJECT_DONE_STATUS=Closed" >> "$GITHUB_ENV"
+          fi
+          # Run logs of a public repository are public: keep task titles out of them.
+          if [ -z "$LOG_TASK_TITLES" ]; then
+            echo "LOG_TASK_TITLES=false" >> "$GITHUB_ENV"
+          fi
       # Optional: join your tailnet for this job when OpenProject is not on the public
-      # internet. Needs a Tailscale OAuth client (scope auth_keys, tag tag:ci); the
-      # ephemeral node is removed when the job ends.
+      # internet. Runs unless TS_OAUTH_CLIENT_ID is empty or a LEAVE_ placeholder. Needs a
+      # Tailscale OAuth client (scope auth_keys, tag tag:ci); the ephemeral node is
+      # removed when the job ends.
       - name: Connect to Tailscale
-        if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.tailscale == 'true'
+        if: steps.guard.outputs.skip != 'true' && env.TS_OAUTH_CLIENT_ID != ''
         uses: tailscale/github-action@v4
         with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          oauth-client-id: ${{ env.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ env.TS_OAUTH_SECRET }}
           tags: tag:ci
       - uses: actions/checkout@v4
         if: steps.guard.outputs.skip != 'true'

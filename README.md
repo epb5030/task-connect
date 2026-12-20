@@ -67,19 +67,75 @@ Pick one:
 - **cron** (Linux/macOS), every 10 minutes:
   `*/10 * * * * cd /path/to/task-connect && task-connect sync >> sync.log 2>&1`
 - **GitHub Actions** (no computer needed): `.github/workflows/sync.yml` runs every 15
-  minutes. In the repository's *Settings → Secrets and variables → Actions*, add the secrets
-  `OPENPROJECT_URL`, `OPENPROJECT_API_KEY`, `HABITICA_USER_ID` and `HABITICA_API_TOKEN`
-  (and optionally the variables `OPENPROJECT_PROJECT`, `OPENPROJECT_FILTERS`,
-  `OPENPROJECT_DONE_STATUS`).
-  Until the secrets are set, the workflow skips itself. Your OpenProject instance must be
-  reachable from the runner: either on the public internet, or on your Tailscale network.
-  For Tailscale, create an OAuth client (*Settings → OAuth clients*, scope `auth_keys`,
-  tag `tag:ci`), add the secrets `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`, and set
-  `OPENPROJECT_URL` to the tailnet address. The workflow then joins your tailnet as a
-  temporary node for each run. Limit `tag:ci` in your Tailscale access rules to the
-  OpenProject host and port.
-  Run logs of a public repository are public, so the workflow leaves work package titles
-  out of the log (it shows only `#id`); set the variable `LOG_TASK_TITLES=true` to show them.
+  minutes and loads every setting from 1Password at runtime (see below). Until it is set
+  up, the workflow skips itself.
+
+### GitHub Actions with 1Password
+
+The workflow reads its settings from one 1Password item through a
+[service account](https://developer.1password.com/docs/service-accounts/) and the official
+`1password/load-secrets-action`. GitHub stores only the service account token.
+
+1. In 1Password, create a service account with **read** access to the vault that holds the
+   item (ideally a vault used only for this).
+2. In the repository's *Settings → Secrets and variables → Actions*, add:
+   - secret `OP_SERVICE_ACCOUNT_TOKEN`: the service account token
+   - variable `OP_VAULT`: the vault name
+   - variable `OP_ITEM`: the item name or ID
+3. Give the item these fields. Labels must match exactly, and every field must exist and
+   have a value (the load step fails on a missing one, and 1Password drops empty fields).
+   For an optional setting you don't use, enter a placeholder starting with `LEAVE_`, such
+   as `LEAVE_EMPTY`; the workflow treats it as not set.
+
+   | Field | Section | Value |
+   |---|---|---|
+   | `OPENPROJECT_URL` | *(none)* | OpenProject address (the tailnet address when using Tailscale) |
+   | `OPENPROJECT_API_KEY` | *(none)* | OpenProject API token |
+   | `HABITICA_USER_ID` | *(none)* | Habitica User ID |
+   | `HABITICA_API_TOKEN` | *(none)* | Habitica API Token |
+   | `TS_OAUTH_CLIENT_ID` | *(none)* | Tailscale OAuth client ID, or `LEAVE_…` to skip Tailscale |
+   | `TS_OAUTH_SECRET` | *(none)* | Tailscale OAuth client secret, or `LEAVE_…` |
+   | `OPENPROJECT_FILTERS` | `variables` | Filter JSON (see *Settings*), or `LEAVE_…` for the default |
+   | `OPENPROJECT_DONE_STATUS` | `variables` | Done status, or `LEAVE_…` for `Closed` |
+   | `LOG_TASK_TITLES` | `variables` | `true`/`false`, or `LEAVE_…` for `false` |
+   | `OPENPROJECT_PROJECT` | `variables` | One project, or `LEAVE_…` for none (e.g. when using filters) |
+
+Your OpenProject instance must be reachable from the runner: either on the public internet,
+or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
+clients*, scope `auth_keys`, tag `tag:ci`) and fill in the two `TS_` fields. The workflow
+then joins your tailnet as a temporary node for each run. Limit `tag:ci` in your Tailscale
+access rules to the OpenProject host and port.
+
+Every loaded value is masked as `***` in the run log, including plain settings. So a word
+like `Closed` or `false` shows as `***` wherever it appears in the log.
+
+Run logs of a public repository are public, so the workflow leaves work package titles out
+of the log (it shows only `#id`) unless `LOG_TASK_TITLES` is `true`.
+
+**Without 1Password:** store the values as GitHub secrets instead. In `sync.yml`, delete the
+*Load settings from 1Password* step, set the guard step to check `OPENPROJECT_URL`, and give
+the job an `env:` block such as:
+
+```yaml
+    env:
+      OPENPROJECT_URL: ${{ secrets.OPENPROJECT_URL }}
+      OPENPROJECT_API_KEY: ${{ secrets.OPENPROJECT_API_KEY }}
+      HABITICA_USER_ID: ${{ secrets.HABITICA_USER_ID }}
+      HABITICA_API_TOKEN: ${{ secrets.HABITICA_API_TOKEN }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      OPENPROJECT_FILTERS: ${{ vars.OPENPROJECT_FILTERS }}
+```
+
+### Local runs with 1Password
+
+With the [1Password CLI](https://developer.1password.com/docs/cli/), you don't need a
+`.env` file holding secrets. Copy `.env.op.example` to `.env.op` (git-ignored), fill in your
+vault and item, and run:
+
+```bash
+op run --env-file .env.op -- task-connect sync --dry-run
+```
 
 ## Settings
 
