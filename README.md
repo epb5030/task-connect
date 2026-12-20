@@ -69,6 +69,8 @@ Pick one:
   (and optionally the variables `OPENPROJECT_PROJECT`, `OPENPROJECT_DONE_STATUS`).
   Until the secrets are set, the workflow skips itself. Your OpenProject instance must be
   reachable from the internet for this option.
+  Run logs of a public repository are public, so the workflow leaves work package titles
+  out of the log (it shows only `#id`); set the variable `LOG_TASK_TITLES=true` to show them.
 
 ## Settings
 
@@ -86,6 +88,7 @@ All settings are environment variables (or lines in `.env`). See `.env.example` 
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when closed from Habitica |
+| `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log |
 | `ALIAS_PREFIX` | `op` | Change if you link more than one OpenProject instance |
 
 Example filter, only work packages assigned to you with a due date:

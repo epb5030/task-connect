@@ -167,7 +167,10 @@ class Syncer:
         fields = {**self.todo_fields(wp), "alias": self.alias_for(wp.id)}
         if not fields["date"]:
             del fields["date"]
-        log.info("Create To-Do for #%d %r", wp.id, wp.subject)
+        if self.cfg.log_task_titles:
+            log.info("Create To-Do for #%d %r", wp.id, wp.subject)
+        else:
+            log.info("Create To-Do for #%d", wp.id)
         if not self.dry_run:
             try:
                 self.hab.create_todo(**fields)

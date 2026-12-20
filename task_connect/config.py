@@ -54,6 +54,7 @@ class Config:
     priority_map: dict = field(default_factory=lambda: dict(DEFAULT_PRIORITY_MAP))
     score_on_openproject_close: bool = True
     comment_on_close: bool = True
+    log_task_titles: bool = True
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -104,6 +105,7 @@ class Config:
             priority_map=priority_map,
             score_on_openproject_close=_bool(os.environ.get("SCORE_ON_OPENPROJECT_CLOSE", "true")),
             comment_on_close=_bool(os.environ.get("COMMENT_ON_CLOSE", "true")),
+            log_task_titles=_bool(os.environ.get("LOG_TASK_TITLES", "true")),
         )
 
 

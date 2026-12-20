@@ -25,6 +25,8 @@ jobs:
       HABITICA_API_TOKEN: ${{ secrets.HABITICA_API_TOKEN }}
       OPENPROJECT_PROJECT: ${{ vars.OPENPROJECT_PROJECT }}
       OPENPROJECT_DONE_STATUS: ${{ vars.OPENPROJECT_DONE_STATUS || 'Closed' }}
+      # Run logs of a public repository are public: keep task titles out of them.
+      LOG_TASK_TITLES: ${{ vars.LOG_TASK_TITLES || 'false' }}
     steps:
       - name: Skip when secrets are not configured
         id: guard

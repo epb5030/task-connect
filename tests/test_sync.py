@@ -237,3 +237,17 @@ def test_errors_on_one_item_do_not_stop_the_run(cfg):
     result = run(cfg, op, hab)
     assert result.created == [6]
     assert len(result.errors) == 1
+
+
+def test_titles_hidden_from_log_when_disabled(cfg, caplog):
+    cfg.log_task_titles = False
+    caplog.set_level("INFO")
+    run(cfg, FakeOpenProject([wp(5, "Secret merger plan")]), FakeHabitica())
+    assert "#5" in caplog.text
+    assert "Secret merger plan" not in caplog.text
+
+
+def test_titles_logged_by_default(cfg, caplog):
+    caplog.set_level("INFO")
+    run(cfg, FakeOpenProject([wp(5, "Write report")]), FakeHabitica())
+    assert "Write report" in caplog.text
