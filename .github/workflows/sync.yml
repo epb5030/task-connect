@@ -1,0 +1,45 @@
+name: Sync OpenProject <-> Habitica
+
+on:
+  schedule:
+    - cron: "*/15 * * * *" # every 15 minutes
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (change nothing)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: task-connect-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENPROJECT_URL: ${{ secrets.OPENPROJECT_URL }}
+      OPENPROJECT_API_KEY: ${{ secrets.OPENPROJECT_API_KEY }}
+      HABITICA_USER_ID: ${{ secrets.HABITICA_USER_ID }}
+      HABITICA_API_TOKEN: ${{ secrets.HABITICA_API_TOKEN }}
+      OPENPROJECT_PROJECT: ${{ vars.OPENPROJECT_PROJECT }}
+      OPENPROJECT_DONE_STATUS: ${{ vars.OPENPROJECT_DONE_STATUS || 'Closed' }}
+    steps:
+      - name: Skip when secrets are not configured
+        id: guard
+        run: |
+          if [ -z "$OPENPROJECT_URL" ] || [ -z "$HABITICA_API_TOKEN" ]; then
+            echo "Secrets not set; skipping. See README > Run it automatically."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      - if: steps.guard.outputs.skip != 'true'
+        run: pip install .
+      - if: steps.guard.outputs.skip != 'true'
+        run: task-connect sync ${{ inputs.dry_run && '--dry-run' || '' }}
