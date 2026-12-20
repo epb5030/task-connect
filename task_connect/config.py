@@ -43,8 +43,13 @@ DEFAULT_PRIORITY_MAP = {
 class Config:
     openproject_url: str
     openproject_api_key: str
-    habitica_user_id: str
-    habitica_api_token: str
+    # Targets: at least one must be configured
+    habitica_user_id: str | None = None
+    habitica_api_token: str | None = None
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    google_refresh_token: str | None = None
+    google_tasklist: str = "OpenProject"
     # Optional settings
     openproject_project: str | None = None
     openproject_filters: list | None = None
@@ -56,57 +61,83 @@ class Config:
     comment_on_close: bool = True
     log_task_titles: bool = True
 
+    @property
+    def habitica_enabled(self) -> bool:
+        return bool(self.habitica_user_id and self.habitica_api_token)
+
+    @property
+    def google_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_refresh_token)
+
     @classmethod
     def from_env(cls) -> "Config":
-        missing = [
-            k
-            for k in (
-                "OPENPROJECT_URL",
-                "OPENPROJECT_API_KEY",
-                "HABITICA_USER_ID",
-                "HABITICA_API_TOKEN",
-            )
-            if not os.environ.get(k)
-        ]
+        missing = [k for k in ("OPENPROJECT_URL", "OPENPROJECT_API_KEY") if not _env(k)]
         if missing:
             raise ConfigError("Missing required settings: " + ", ".join(missing))
+        for group in (
+            ("HABITICA_USER_ID", "HABITICA_API_TOKEN"),
+            ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN"),
+        ):
+            given = [k for k in group if _env(k)]
+            if given and len(given) < len(group):
+                raise ConfigError(
+                    "Incomplete settings: " + ", ".join(k for k in group if not _env(k)) + " not set"
+                )
+        if not (_env("HABITICA_USER_ID") or _env("GOOGLE_CLIENT_ID")):
+            raise ConfigError(
+                "Nothing to sync to: set HABITICA_USER_ID and HABITICA_API_TOKEN, and/or "
+                "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN"
+            )
 
         filters = None
-        if os.environ.get("OPENPROJECT_FILTERS"):
+        if _env("OPENPROJECT_FILTERS"):
             try:
-                filters = json.loads(os.environ["OPENPROJECT_FILTERS"])
+                filters = json.loads(_env("OPENPROJECT_FILTERS"))
             except json.JSONDecodeError as e:
                 raise ConfigError(f"OPENPROJECT_FILTERS is not valid JSON: {e}") from e
             if not isinstance(filters, list):
                 raise ConfigError("OPENPROJECT_FILTERS must be a JSON list")
 
         priority_map = dict(DEFAULT_PRIORITY_MAP)
-        if os.environ.get("PRIORITY_MAP"):
+        if _env("PRIORITY_MAP"):
             try:
-                custom = json.loads(os.environ["PRIORITY_MAP"])
+                custom = json.loads(_env("PRIORITY_MAP"))
             except json.JSONDecodeError as e:
                 raise ConfigError(f"PRIORITY_MAP is not valid JSON: {e}") from e
             priority_map.update({str(k).lower(): float(v) for k, v in custom.items()})
 
-        alias_prefix = os.environ.get("ALIAS_PREFIX", "op").strip()
+        alias_prefix = _env("ALIAS_PREFIX", "op").strip()
         if not alias_prefix or not all(c.isalnum() or c in "-_" for c in alias_prefix):
             raise ConfigError("ALIAS_PREFIX may only contain letters, digits, '-' and '_'")
 
         return cls(
-            openproject_url=os.environ["OPENPROJECT_URL"].rstrip("/"),
-            openproject_api_key=os.environ["OPENPROJECT_API_KEY"],
-            habitica_user_id=os.environ["HABITICA_USER_ID"],
-            habitica_api_token=os.environ["HABITICA_API_TOKEN"],
-            openproject_project=os.environ.get("OPENPROJECT_PROJECT") or None,
+            openproject_url=_env("OPENPROJECT_URL").rstrip("/"),
+            openproject_api_key=_env("OPENPROJECT_API_KEY"),
+            habitica_user_id=_env("HABITICA_USER_ID") or None,
+            habitica_api_token=_env("HABITICA_API_TOKEN") or None,
+            google_client_id=_env("GOOGLE_CLIENT_ID") or None,
+            google_client_secret=_env("GOOGLE_CLIENT_SECRET") or None,
+            google_refresh_token=_env("GOOGLE_REFRESH_TOKEN") or None,
+            google_tasklist=_env("GOOGLE_TASKLIST", "OpenProject"),
+            openproject_project=_env("OPENPROJECT_PROJECT") or None,
             openproject_filters=filters,
-            openproject_done_status=os.environ.get("OPENPROJECT_DONE_STATUS", "Closed"),
-            habitica_url=os.environ.get("HABITICA_URL", "https://habitica.com").rstrip("/"),
+            openproject_done_status=_env("OPENPROJECT_DONE_STATUS", "Closed"),
+            habitica_url=_env("HABITICA_URL", "https://habitica.com").rstrip("/"),
             alias_prefix=alias_prefix,
             priority_map=priority_map,
-            score_on_openproject_close=_bool(os.environ.get("SCORE_ON_OPENPROJECT_CLOSE", "true")),
-            comment_on_close=_bool(os.environ.get("COMMENT_ON_CLOSE", "true")),
-            log_task_titles=_bool(os.environ.get("LOG_TASK_TITLES", "true")),
+            score_on_openproject_close=_bool(_env("SCORE_ON_OPENPROJECT_CLOSE", "true")),
+            comment_on_close=_bool(_env("COMMENT_ON_CLOSE", "true")),
+            log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
         )
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read a setting. Empty values and placeholders starting with "LEAVE_" (used
+    in 1Password, which drops empty fields) count as not set."""
+    value = os.environ.get(name, "").strip()
+    if not value or value.startswith("LEAVE_"):
+        return default
+    return value
 
 
 def _bool(value: str) -> bool:

@@ -6,9 +6,12 @@ from task_connect.config import Config
 from task_connect.http import ApiError
 from task_connect.openproject import WorkPackage
 from task_connect.sync import Syncer
+from task_connect.targets import GoogleTasksTarget, HabiticaTarget
 
 OPEN = "/api/v3/statuses/1"
 CLOSED = "/api/v3/statuses/12"
+HAB = "Habitica"
+GOO = "Google Tasks"
 
 
 def wp(id, subject="Task", status=OPEN, **kw):
@@ -27,16 +30,19 @@ def wp(id, subject="Task", status=OPEN, **kw):
 
 
 class FakeOpenProject:
-    def __init__(self, open_wps, all_wps=None):
+    def __init__(self, open_wps, all_wps=None, fail_status=False):
         self.open_wps = open_wps
         self.all_wps = {w.id: w for w in (all_wps or open_wps)}
         self.status_changes = []
         self.comments = []
+        self.lookups = []
+        self.fail_status = fail_status
 
     def list_work_packages(self, filters=None, project=None):
         return list(self.open_wps)
 
     def get_work_package(self, wp_id):
+        self.lookups.append(wp_id)
         return self.all_wps.get(wp_id)
 
     def statuses(self):
@@ -52,6 +58,8 @@ class FakeOpenProject:
         return self.statuses()[w.status_href]["isClosed"]
 
     def set_status(self, w, href):
+        if self.fail_status:
+            raise ApiError("OpenProject", 422, "Status is invalid")
         self.status_changes.append((w.id, href, w.lock_version))
 
     def add_comment(self, wp_id, text):
@@ -95,6 +103,45 @@ class FakeHabitica:
         self.deleted.append(task_id)
 
 
+class FakeGoogle:
+    def __init__(self, tasks=(), has_list=True):
+        self.lists = [{"id": "L1", "title": "OpenProject"}] if has_list else []
+        self.tasks_by_id = {t["id"]: dict(t) for t in tasks}
+        self.inserted, self.patched, self.deleted = [], [], []
+        self._n = 0
+
+    def find_list(self, title):
+        return next((tl for tl in self.lists if tl["title"] == title), None)
+
+    def create_list(self, title):
+        tl = {"id": f"L{len(self.lists) + 1}", "title": title}
+        self.lists.append(tl)
+        return tl
+
+    def tasks(self, list_id):
+        return list(self.tasks_by_id.values())
+
+    def insert_task(self, list_id, **fields):
+        self._n += 1
+        task = {"id": f"g{self._n}", "status": "needsAction", **fields}
+        self.tasks_by_id[task["id"]] = task
+        self.inserted.append(fields)
+        return task
+
+    def patch_task(self, list_id, task_id, **fields):
+        self.tasks_by_id[task_id].update(fields)
+        self.patched.append((task_id, fields))
+
+    def delete_task(self, list_id, task_id):
+        del self.tasks_by_id[task_id]
+        self.deleted.append(task_id)
+
+
+def gtask(id, wp_id, status="needsAction", **kw):
+    return {"id": id, "title": kw.get("title", "Task"), "status": status,
+            "notes": kw.get("notes", f"OpenProject #{wp_id} · Demo\nhttps://op.example/work_packages/{wp_id}")}
+
+
 @pytest.fixture
 def cfg():
     return Config(
@@ -105,15 +152,25 @@ def cfg():
     )
 
 
-def run(cfg, op, hab, dry_run=False):
-    return Syncer(cfg, op, hab, dry_run=dry_run).run()
+def hab_target(hab, cfg):
+    return HabiticaTarget(hab, cfg.alias_prefix, cfg.priority_map, cfg.score_on_openproject_close)
 
 
+def run(cfg, op, hab=None, google=None, dry_run=False):
+    targets = []
+    if hab is not None:
+        targets.append(hab_target(hab, cfg))
+    if google is not None:
+        targets.append(GoogleTasksTarget(google))
+    return Syncer(cfg, op, targets, dry_run=dry_run).run()
+
+
+# ------------------------------------------------------------------ Habitica
 def test_creates_todo_for_new_work_package(cfg):
     op = FakeOpenProject([wp(5, "Write report", due_date="2026-12-24", priority="High", description="Details")])
     hab = FakeHabitica()
     result = run(cfg, op, hab)
-    assert result.created == [5]
+    assert result.created[HAB] == [5]
     created = hab.created[0]
     assert created["alias"] == "op-5"
     assert created["text"] == "Write report"
@@ -127,17 +184,15 @@ def test_second_run_is_a_no_op(cfg):
     op = FakeOpenProject([wp(5, due_date="2026-12-24")])
     hab = FakeHabitica()
     run(cfg, op, hab)
-    # Habitica returns the date as a full timestamp.
-    task = next(iter(hab.tasks.values()))
-    task["date"] = "2026-12-24T00:00:00.000Z"
+    next(iter(hab.tasks.values()))["date"] = "2026-12-24T00:00:00.000Z"  # Habitica returns a timestamp
     result = run(cfg, op, hab)
-    assert result.created == [] and result.updated == []
+    assert not result.created[HAB] and not result.updated[HAB]
 
 
 def test_updates_changed_subject(cfg):
     hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Old", "notes": "", "priority": 1}])
     result = run(cfg, FakeOpenProject([wp(5, "New title")]), hab)
-    assert result.updated == [5]
+    assert result.updated[HAB] == [5]
     assert hab.tasks["a"]["text"] == "New title"
 
 
@@ -147,7 +202,7 @@ def test_completed_in_habitica_closes_work_package(cfg):
     result = run(cfg, op, hab)
     assert result.closed_in_openproject == [5]
     assert op.status_changes == [(5, CLOSED, 7)]
-    assert op.comments and op.comments[0][0] == 5
+    assert op.comments and "Habitica" in op.comments[0][1]
     assert hab.tasks["a"]["alias"].startswith("op-5-done-")
 
 
@@ -155,7 +210,7 @@ def test_closed_in_openproject_checks_off_todo(cfg):
     op = FakeOpenProject([], all_wps=[wp(5, status=CLOSED)])
     hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task"}])
     result = run(cfg, op, hab)
-    assert result.completed_in_habitica == [5]
+    assert result.completed[HAB] == [5]
     assert hab.scored == ["a"]
     assert hab.tasks["a"]["alias"].startswith("op-5-done-")
 
@@ -165,7 +220,7 @@ def test_closed_in_openproject_deletes_when_scoring_disabled(cfg):
     op = FakeOpenProject([], all_wps=[wp(5, status=CLOSED)])
     hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task"}])
     result = run(cfg, op, hab)
-    assert result.removed_from_habitica == [5]
+    assert result.removed[HAB] == [5]
     assert hab.deleted == ["a"]
 
 
@@ -176,7 +231,7 @@ def test_deleted_or_reassigned_work_package_removes_todo(cfg):
         {"id": "b", "alias": "op-6", "text": "y"},
     ])
     result = run(cfg, op, hab)
-    assert sorted(result.removed_from_habitica) == [5, 6]
+    assert sorted(result.removed[HAB]) == [5, 6]
     assert hab.tasks == {}
 
 
@@ -186,7 +241,7 @@ def test_reopened_work_package_gets_new_todo(cfg):
     run(cfg, op, hab)  # closes the work package and archives the alias
     op.status_changes.clear()
     result = run(cfg, op, hab)  # work package is open again
-    assert result.created == [5]
+    assert result.created[HAB] == [5]
     assert op.status_changes == []
 
 
@@ -196,7 +251,7 @@ def test_unlinked_habitica_todos_are_ignored(cfg):
         {"id": "b", "alias": "op-5-done-123", "text": "old"},
     ])
     result = run(cfg, FakeOpenProject([]), hab)
-    assert result.removed_from_habitica == [] and hab.deleted == []
+    assert not result.removed[HAB] and hab.deleted == []
 
 
 def test_alias_held_by_old_completed_todo(cfg):
@@ -206,7 +261,7 @@ def test_alias_held_by_old_completed_todo(cfg):
     hab.completed_todos = lambda: []
     result = run(cfg, op, hab)
     assert result.closed_in_openproject == [5]
-    assert result.created == []
+    assert not result.created[HAB]
 
 
 def test_dry_run_changes_nothing(cfg):
@@ -215,11 +270,14 @@ def test_dry_run_changes_nothing(cfg):
         todos=[{"id": "c", "alias": "op-7", "text": "x"}],
         completed=[{"id": "b", "alias": "op-6", "completed": True}],
     )
-    result = run(cfg, op, hab, dry_run=True)
-    assert result.created == [5]
+    google = FakeGoogle(has_list=False)
+    result = run(cfg, op, hab, google, dry_run=True)
+    assert result.created[HAB] == [5]
+    assert result.created[GOO] == [5]  # 6 is already done in Habitica: closed, not created
     assert result.closed_in_openproject == [6]
-    assert result.completed_in_habitica == [7]
+    assert result.completed[HAB] == [7]
     assert hab.created == hab.updated == hab.scored == hab.deleted == []
+    assert google.inserted == google.patched == [] and google.lists == []
     assert op.status_changes == [] and op.comments == []
 
 
@@ -235,14 +293,22 @@ def test_errors_on_one_item_do_not_stop_the_run(cfg):
 
     hab.create_todo = flaky
     result = run(cfg, op, hab)
-    assert result.created == [6]
+    assert result.created[HAB] == [6]
     assert len(result.errors) == 1
+
+
+def test_failed_close_keeps_link_for_retry(cfg):
+    op = FakeOpenProject([wp(5)], fail_status=True)
+    hab = FakeHabitica(completed=[{"id": "a", "alias": "op-5", "completed": True}])
+    result = run(cfg, op, hab)
+    assert result.errors and not result.closed_in_openproject
+    assert hab.tasks["a"]["alias"] == "op-5"  # not archived: tried again next run
 
 
 def test_titles_hidden_from_log_when_disabled(cfg, caplog):
     cfg.log_task_titles = False
     caplog.set_level("INFO")
-    run(cfg, FakeOpenProject([wp(5, "Secret merger plan")]), FakeHabitica())
+    run(cfg, FakeOpenProject([wp(5, "Secret merger plan")]), FakeHabitica(), FakeGoogle())
     assert "#5" in caplog.text
     assert "Secret merger plan" not in caplog.text
 
@@ -251,3 +317,117 @@ def test_titles_logged_by_default(cfg, caplog):
     caplog.set_level("INFO")
     run(cfg, FakeOpenProject([wp(5, "Write report")]), FakeHabitica())
     assert "Write report" in caplog.text
+
+
+# -------------------------------------------------------------- Google Tasks
+def test_google_creates_list_and_task(cfg):
+    google = FakeGoogle(has_list=False)
+    result = run(cfg, FakeOpenProject([wp(5, "Write report", due_date="2026-12-24")]), google=google)
+    assert result.created[GOO] == [5]
+    assert google.lists == [{"id": "L1", "title": "OpenProject"}]
+    task = google.inserted[0]
+    assert task["title"] == "Write report"
+    assert task["due"] == "2026-12-24T00:00:00.000Z"
+    assert task["notes"].startswith("OpenProject #5 · Demo\n")
+
+
+def test_google_no_due_date_is_left_out(cfg):
+    google = FakeGoogle()
+    run(cfg, FakeOpenProject([wp(5)]), google=google)
+    assert "due" not in google.inserted[0]
+
+
+def test_google_second_run_is_a_no_op(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-24")])
+    google = FakeGoogle()
+    run(cfg, op, google=google)
+    result = run(cfg, op, google=google)
+    assert not result.created[GOO] and not result.updated[GOO]
+
+
+def test_google_updates_changed_due_date(cfg):
+    google = FakeGoogle([{**gtask("g1", 5), "due": "2026-12-24T00:00:00.000Z"}])
+    result = run(cfg, FakeOpenProject([wp(5, due_date="2026-12-31")]), google=google)
+    assert result.updated[GOO] == [5]
+    assert google.patched == [("g1", {"due": "2026-12-31T00:00:00.000Z"})]
+
+
+def test_google_completed_closes_work_package(cfg):
+    op = FakeOpenProject([wp(5)])
+    google = FakeGoogle([gtask("g1", 5, status="completed")])
+    result = run(cfg, op, google=google)
+    assert result.closed_in_openproject == [5]
+    assert "Google Tasks" in op.comments[0][1]
+    assert google.tasks_by_id["g1"]["notes"].startswith("[done] OpenProject #5")
+
+
+def test_google_closed_in_openproject_completes_task(cfg):
+    op = FakeOpenProject([], all_wps=[wp(5, status=CLOSED)])
+    google = FakeGoogle([gtask("g1", 5)])
+    result = run(cfg, op, google=google)
+    assert result.completed[GOO] == [5]
+    patched = google.tasks_by_id["g1"]
+    assert patched["status"] == "completed"
+    assert patched["notes"].startswith("[done] ")
+
+
+def test_google_ignores_unlinked_and_deleted_tasks(cfg):
+    google = FakeGoogle([
+        {"id": "x", "title": "Groceries", "status": "needsAction", "notes": "milk"},
+        {**gtask("y", 5), "deleted": True},
+        gtask("z", 6, notes="[done] OpenProject #6 · Demo"),
+    ])
+    result = run(cfg, FakeOpenProject([]), google=google)
+    assert not result.removed[GOO] and google.deleted == []
+
+
+def test_google_reopened_work_package_gets_new_task(cfg):
+    op = FakeOpenProject([wp(5)])
+    google = FakeGoogle([gtask("g1", 5, status="completed")])
+    run(cfg, op, google=google)
+    op.status_changes.clear()
+    result = run(cfg, op, google=google)
+    assert result.created[GOO] == [5]
+    assert op.status_changes == []
+
+
+# ------------------------------------------------------------- both targets
+def test_both_targets_get_new_task(cfg):
+    hab, google = FakeHabitica(), FakeGoogle()
+    result = run(cfg, FakeOpenProject([wp(5)]), hab, google)
+    assert result.created[HAB] == [5] and result.created[GOO] == [5]
+
+
+def test_done_in_google_closes_and_checks_off_habitica(cfg):
+    op = FakeOpenProject([wp(5)])
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task"}])
+    google = FakeGoogle([gtask("g1", 5, status="completed")])
+    result = run(cfg, op, hab, google)
+    assert result.closed_in_openproject == [5]
+    assert len(op.status_changes) == 1
+    assert hab.scored == ["a"] and result.completed[HAB] == [5]
+    assert not result.created[HAB] and not result.updated[HAB]
+    # Next run: nothing is open, nothing is linked any more.
+    op.open_wps = []
+    op.all_wps[5] = wp(5, status=CLOSED)
+    result = run(cfg, op, hab, google)
+    assert not result.completed[HAB] and not result.removed[GOO] and not result.closed_in_openproject
+
+
+def test_closed_in_openproject_completes_both_and_looks_up_once(cfg):
+    op = FakeOpenProject([], all_wps=[wp(5, status=CLOSED)])
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task"}])
+    google = FakeGoogle([gtask("g1", 5)])
+    result = run(cfg, op, hab, google)
+    assert result.completed[HAB] == [5] and result.completed[GOO] == [5]
+    assert op.lookups == [5]
+
+
+def test_one_target_down_does_not_stop_the_other(cfg):
+    google = FakeGoogle()
+    google.tasks = lambda list_id: (_ for _ in ()).throw(ApiError("Google", 503, "down"))
+    hab = FakeHabitica()
+    result = run(cfg, FakeOpenProject([wp(5)]), hab, google)
+    assert result.created[HAB] == [5]
+    assert not result.created[GOO]
+    assert any("Google Tasks" in e for e in result.errors)

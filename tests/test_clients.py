@@ -155,3 +155,104 @@ def test_config_missing(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     with pytest.raises(ConfigError, match="OPENPROJECT_URL"):
         Config.from_env()
+
+
+# -------------------------------------------------------------- Google Tasks
+from task_connect.google_tasks import GoogleTasksClient  # noqa: E402
+
+TOKEN = FakeResponse(body={"access_token": "at1", "expires_in": 3600})
+
+
+def test_google_refreshes_token_and_pages_tasks():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(body={"items": [{"id": "a"}], "nextPageToken": "p2"}),
+        FakeResponse(body={"items": [{"id": "b"}]}),
+    ])
+    g = GoogleTasksClient("cid", "csecret", "rtok", session=session)
+    assert [t["id"] for t in g.tasks("L1")] == ["a", "b"]
+    method, url, kwargs = session.calls[0]
+    assert (method, url) == ("POST", "https://oauth2.googleapis.com/token")
+    assert kwargs["data"]["refresh_token"] == "rtok"
+    _, url, kwargs = session.calls[1]
+    assert url == "https://tasks.googleapis.com/tasks/v1/lists/L1/tasks"
+    assert kwargs["headers"]["Authorization"] == "Bearer at1"
+    assert kwargs["params"]["showCompleted"] == "true" and kwargs["params"]["showHidden"] == "true"
+    assert session.calls[2][2]["params"]["pageToken"] == "p2"
+    assert len([c for c in session.calls if "oauth2" in c[1]]) == 1  # token reused
+
+
+def test_google_retries_once_with_new_token_on_401():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(status=401, body={"error": {"message": "expired"}}),
+        FakeResponse(body={"access_token": "at2", "expires_in": 3600}),
+        FakeResponse(body={"id": "t1"}),
+    ])
+    g = GoogleTasksClient("cid", "cs", "rt", session=session)
+    assert g.patch_task("L1", "t1", status="completed") == {"id": "t1"}
+    method, url, kwargs = session.calls[3]
+    assert method == "PATCH" and url.endswith("/lists/L1/tasks/t1")
+    assert kwargs["headers"]["Authorization"] == "Bearer at2"
+    assert kwargs["json"] == {"status": "completed"}
+
+
+def test_google_revoked_refresh_token_explains_fix():
+    session = FakeSession([FakeResponse(status=400, body={"error": "invalid_grant"})])
+    with pytest.raises(ApiError, match="google-auth"):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+def test_google_api_error_message():
+    session = FakeSession([TOKEN, FakeResponse(status=403, body={"error": {"message": "Tasks API has not been used"}})])
+    with pytest.raises(ApiError, match="Tasks API has not been used"):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+# ------------------------------------------------------------------- config
+BASE_ENV = {"OPENPROJECT_URL": "https://op.example", "OPENPROJECT_API_KEY": "k"}
+ALL_KEYS = [
+    "OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
+    "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS",
+]
+
+
+def set_env(monkeypatch, values):
+    for k in ALL_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in values.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_config_google_only(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "GOOGLE_CLIENT_ID": "c", "GOOGLE_CLIENT_SECRET": "s",
+                          "GOOGLE_REFRESH_TOKEN": "r", "GOOGLE_TASKLIST": "Work"})
+    cfg = Config.from_env()
+    assert cfg.google_enabled and not cfg.habitica_enabled
+    assert cfg.google_tasklist == "Work"
+
+
+def test_config_needs_a_target(monkeypatch):
+    set_env(monkeypatch, BASE_ENV)
+    with pytest.raises(ConfigError, match="Nothing to sync to"):
+        Config.from_env()
+
+
+def test_config_incomplete_google(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "GOOGLE_CLIENT_ID": "c"})
+    with pytest.raises(ConfigError, match="GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN not set"):
+        Config.from_env()
+
+
+def test_config_leave_placeholders_count_as_unset(monkeypatch):
+    set_env(monkeypatch, {
+        **BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+        "GOOGLE_CLIENT_ID": "LEAVE_EMPTY", "GOOGLE_CLIENT_SECRET": "LEAVE_EMPTY",
+        "GOOGLE_REFRESH_TOKEN": "LEAVE_EMPTY",
+        "OPENPROJECT_PROJECT": "LEAVE_EMPTY_WHEN_USING_FILTERS", "OPENPROJECT_FILTERS": "LEAVE_EMPTY",
+    })
+    cfg = Config.from_env()
+    assert not cfg.google_enabled and cfg.habitica_enabled
+    assert cfg.openproject_project is None and cfg.openproject_filters is None

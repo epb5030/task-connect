@@ -1,35 +1,42 @@
 # task-connect
 
-Links your **OpenProject** work packages with **Habitica** To-Dos, in both directions.
+Links your **OpenProject** work packages with **Habitica** To-Dos and/or **Google Tasks**,
+in both directions. Turn on one app or both.
 
 | What happens | Result |
 |---|---|
-| A work package is assigned to you in OpenProject | A Habitica To-Do appears (title, link, description, due date, difficulty from priority) |
-| You edit the work package (title, description, due date, priority) | The To-Do is updated |
-| You check off the To-Do in Habitica | The work package is set to **Closed** (configurable) with a comment |
-| The work package is closed in OpenProject | The To-Do is checked off, so you still earn XP and gold |
-| The work package is deleted or reassigned to someone else | The To-Do is removed |
-| A closed work package is reopened | A fresh To-Do is created |
+| A work package is assigned to you in OpenProject | A task appears in each app (title, link, description, due date; in Habitica, difficulty from priority) |
+| You edit the work package (title, description, due date, priority) | The tasks are updated |
+| You complete the task in **any** app | The work package is set to **Closed** (configurable) with a comment, and the task is completed in the other app too |
+| The work package is closed in OpenProject | The tasks are completed (in Habitica you still earn XP and gold) |
+| The work package is deleted or reassigned to someone else | The tasks are removed |
+| A closed work package is reopened | Fresh tasks are created |
 
-Your own Habitica To-Dos are never touched: only To-Dos created by this tool are managed.
+Your own tasks are never touched: only tasks created by this tool are managed.
 
 ## How the link works
 
-Each To-Do it creates gets a Habitica **alias** `op-<work package id>` (for example `op-123`).
-That alias *is* the link, so there is no database or state file: you can run the tool from
-anywhere (your PC, a server, a scheduled GitHub Action) and it picks up where it left off.
+The link is stored in the task itself, so there is no database or state file: you can run
+the tool from anywhere (your PC, a server, a scheduled GitHub Action) and it picks up where
+it left off.
 
-OpenProject is the source of truth for the task details. If you rename a linked To-Do in
-Habitica, the next sync puts back the OpenProject title. Checking it off is the only change
-that flows from Habitica to OpenProject.
+- **Habitica:** each To-Do gets the **alias** `op-<work package id>` (for example `op-123`).
+- **Google Tasks:** tasks go into their own task list (default **OpenProject**), and the
+  first line of each task's notes reads `OpenProject #123 · <project>`. Keep that line: if
+  you delete it, the tool no longer recognises the task and creates a new one.
+
+OpenProject is the source of truth for the task details. If you rename a linked task, the
+next sync puts back the OpenProject title. Completing it is the only change that flows back
+to OpenProject.
 
 ## Setup
 
 1. **Get your keys**
    - OpenProject: *Avatar → My account → Access tokens → API → + API token*.
      (An administrator may need to enable *Administration → API → Enable REST web service*.)
-   - Habitica: *Settings → Site Data* (<https://habitica.com/user/settings/siteData>):
+   - Habitica (optional): *Settings → Site Data* (<https://habitica.com/user/settings/siteData>):
      copy **User ID** and **API Token**.
+   - Google Tasks (optional): see [Google Tasks setup](#google-tasks-setup).
 
 2. **Install** (Python 3.10+):
 
@@ -37,7 +44,7 @@ that flows from Habitica to OpenProject.
    git clone https://github.com/epb5030/task-connect.git
    cd task-connect
    uv sync --locked       # or: pip install .
-   cp .env.example .env   # then fill in the four required values
+   cp .env.example .env   # then fill in OpenProject and at least one app
    ```
 
    With [uv](https://docs.astral.sh/uv/), the exact versions pinned in `uv.lock` are
@@ -58,6 +65,35 @@ that flows from Habitica to OpenProject.
    task-connect sync --dry-run   # prints what would change, changes nothing
    task-connect sync
    ```
+
+## Google Tasks setup
+
+Google needs a one-time sign-in that gives the tool a **refresh token**. You do this once,
+on your own computer.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project (or
+   pick one) and enable the **Google Tasks API** (*APIs & Services → Library*).
+2. Set up the **OAuth consent screen** (*Google Auth platform*): user type *External* (or
+   *Internal* for a Google Workspace organisation), and add yourself as a test user.
+3. **Publish the app** (*Audience → Publish app*). While an External app is in *Testing*,
+   Google expires its refresh tokens after **7 days**, and the scheduled sync would stop.
+   A published app that only you use doesn't need Google's verification. Google shows an
+   "unverified app" warning once, when you sign in. *Internal* apps don't have this limit.
+4. Create an **OAuth client** (*Clients → Create client*) of type **Desktop app**, and copy
+   its client ID and secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+5. Run, on your own computer:
+
+   ```bash
+   task-connect google-auth
+   ```
+
+   Your browser opens; sign in and allow access to Google Tasks. The command prints a
+   refresh token: store it as `GOOGLE_REFRESH_TOKEN` (in 1Password, or `.env`). Treat it
+   like a password.
+6. `task-connect check` should now report `Google Tasks: signed in`. The task list
+   (`GOOGLE_TASKLIST`, default `OpenProject`) is created on the first sync.
+
+If the token stops working (`refresh token expired or revoked`), run `google-auth` again.
 
 ## Run it automatically
 
@@ -91,14 +127,18 @@ The workflow reads its settings from one 1Password item through a
    |---|---|---|
    | `OPENPROJECT_URL` | *(none)* | OpenProject address (the tailnet address when using Tailscale) |
    | `OPENPROJECT_API_KEY` | *(none)* | OpenProject API token |
-   | `HABITICA_USER_ID` | *(none)* | Habitica User ID |
-   | `HABITICA_API_TOKEN` | *(none)* | Habitica API Token |
+   | `HABITICA_USER_ID` | *(none)* | Habitica User ID, or `LEAVE_…` if you don't use Habitica |
+   | `HABITICA_API_TOKEN` | *(none)* | Habitica API Token, or `LEAVE_…` |
+   | `GOOGLE_CLIENT_ID` | *(none)* | Google OAuth client ID, or `LEAVE_…` if you don't use Google Tasks |
+   | `GOOGLE_CLIENT_SECRET` | *(none)* | Google OAuth client secret, or `LEAVE_…` |
+   | `GOOGLE_REFRESH_TOKEN` | *(none)* | From `task-connect google-auth`, or `LEAVE_…` |
    | `TS_OAUTH_CLIENT_ID` | *(none)* | Tailscale OAuth client ID, or `LEAVE_…` to skip Tailscale |
    | `TS_OAUTH_SECRET` | *(none)* | Tailscale OAuth client secret, or `LEAVE_…` |
    | `OPENPROJECT_FILTERS` | `variables` | Filter JSON (see *Settings*), or `LEAVE_…` for the default |
    | `OPENPROJECT_DONE_STATUS` | `variables` | Done status, or `LEAVE_…` for `Closed` |
    | `LOG_TASK_TITLES` | `variables` | `true`/`false`, or `LEAVE_…` for `false` |
    | `OPENPROJECT_PROJECT` | `variables` | One project, or `LEAVE_…` for none (e.g. when using filters) |
+   | `GOOGLE_TASKLIST` | `variables` | Google task list name, or `LEAVE_…` for `OpenProject` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -140,19 +180,25 @@ op run --env-file .env.op -- task-connect sync --dry-run
 ## Settings
 
 All settings are environment variables (or lines in `.env`). See `.env.example` for details.
+Set up at least one app: both Habitica values, and/or all three Google values. An empty
+value, or one starting with `LEAVE_`, counts as not set.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPENPROJECT_URL` | *required* | e.g. `https://yourcompany.openproject.com` |
 | `OPENPROJECT_API_KEY` | *required* | OpenProject API token |
-| `HABITICA_USER_ID` | *required* | Habitica User ID |
-| `HABITICA_API_TOKEN` | *required* | Habitica API Token |
+| `HABITICA_USER_ID` | *(optional)* | Habitica User ID |
+| `HABITICA_API_TOKEN` | *(optional)* | Habitica API Token |
+| `GOOGLE_CLIENT_ID` | *(optional)* | Google OAuth client ID (see *Google Tasks setup*) |
+| `GOOGLE_CLIENT_SECRET` | *(optional)* | Google OAuth client secret |
+| `GOOGLE_REFRESH_TOKEN` | *(optional)* | From `task-connect google-auth` |
+| `GOOGLE_TASKLIST` | `OpenProject` | Google task list used for synced tasks |
 | `OPENPROJECT_PROJECT` | all projects | Only sync this project (identifier or id) |
 | `OPENPROJECT_DONE_STATUS` | `Closed` | Status set when you check the To-Do off |
 | `OPENPROJECT_FILTERS` | assigned to me, open | OpenProject API filter JSON choosing what to sync |
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
-| `COMMENT_ON_CLOSE` | `true` | Comment on the work package when closed from Habitica |
+| `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed from a task app |
 | `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log |
 | `ALIAS_PREFIX` | `op` | Change if you link more than one OpenProject instance |
 

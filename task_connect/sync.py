@@ -1,60 +1,61 @@
-"""Two-way link between OpenProject work packages and Habitica To-Dos.
+"""Two-way link between OpenProject work packages and one or more task apps.
 
-How the link works (no database needed):
-  Every Habitica To-Do created by this tool gets the alias ``<prefix>-<work package id>``
-  (e.g. ``op-123``). Each run rebuilds the mapping from those aliases.
+Rules applied on each run, for every enabled target (Habitica, Google Tasks):
 
-Rules applied on each run:
-  * Open work package with no linked To-Do      -> create a Habitica To-Do
-  * Open work package with an active To-Do      -> update title/notes/due date/difficulty
-  * Open work package whose To-Do was checked off in Habitica
-                                                -> set the work package to the "done" status
-  * Linked To-Do whose work package was closed in OpenProject
-                                                -> check off the To-Do (you get the reward)
-  * Linked To-Do whose work package was deleted, or no longer matches the
-    filter (e.g. reassigned to someone else)   -> delete the To-Do
+  * Open work package with no linked task     -> create a task
+  * Open work package with a linked open task -> update title/notes/due date (and
+                                                 Habitica difficulty)
+  * Open work package whose task was completed in ANY target
+                                              -> set the work package to the "done"
+                                                 status, and complete its task in the
+                                                 other targets
+  * Linked open task whose work package was closed in OpenProject
+                                              -> complete the task
+  * Linked open task whose work package was deleted, or no longer matches the
+    filter (e.g. reassigned to someone else) -> delete the task
 
-When a pair is finished, the To-Do's alias is renamed to ``<prefix>-<id>-done-<timestamp>``
-so a reopened work package gets a fresh To-Do instead of being closed again.
+How each target stores the link is described in ``targets.py``.
 """
 
 from __future__ import annotations
 
 import logging
-import re
-import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .config import Config
-from .habitica import HabiticaClient
 from .http import ApiError
 from .openproject import OpenProjectClient, WorkPackage
+from .targets import Target
 
 log = logging.getLogger(__name__)
 
-MAX_NOTES_DESCRIPTION = 1500
+
+def _per_target() -> defaultdict:
+    return defaultdict(list)
 
 
 @dataclass
 class SyncResult:
-    created: list[int] = field(default_factory=list)
-    updated: list[int] = field(default_factory=list)
+    # Per target name: work package ids.
+    created: defaultdict = field(default_factory=_per_target)
+    updated: defaultdict = field(default_factory=_per_target)
+    completed: defaultdict = field(default_factory=_per_target)
+    removed: defaultdict = field(default_factory=_per_target)
     closed_in_openproject: list[int] = field(default_factory=list)
-    completed_in_habitica: list[int] = field(default_factory=list)
-    removed_from_habitica: list[int] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
+        names = sorted(set(self.created) | set(self.updated) | set(self.completed) | set(self.removed))
         parts = [
-            f"created {len(self.created)}",
-            f"updated {len(self.updated)}",
-            f"closed in OpenProject {len(self.closed_in_openproject)}",
-            f"completed in Habitica {len(self.completed_in_habitica)}",
-            f"removed from Habitica {len(self.removed_from_habitica)}",
+            f"{name}: created {len(self.created[name])}, updated {len(self.updated[name])}, "
+            f"completed {len(self.completed[name])}, removed {len(self.removed[name])}"
+            for name in names
         ]
+        parts.append(f"closed in OpenProject {len(self.closed_in_openproject)}")
         if self.errors:
             parts.append(f"errors {len(self.errors)}")
-        return ", ".join(parts)
+        return "; ".join(parts)
 
 
 class Syncer:
@@ -62,59 +63,17 @@ class Syncer:
         self,
         config: Config,
         openproject: OpenProjectClient,
-        habitica: HabiticaClient,
+        targets: list[Target],
         dry_run: bool = False,
     ):
         self.cfg = config
         self.op = openproject
-        self.hab = habitica
+        self.targets = targets
         self.dry_run = dry_run
-        self._alias_re = re.compile(rf"^{re.escape(config.alias_prefix)}-(\d+)$")
+        self._wp_cache: dict[int, WorkPackage | None] = {}
 
-    # -- alias helpers -------------------------------------------------
-    def alias_for(self, wp_id: int) -> str:
-        return f"{self.cfg.alias_prefix}-{wp_id}"
-
-    def linked_id(self, task: dict) -> int | None:
-        m = self._alias_re.match(task.get("alias") or "")
-        return int(m.group(1)) if m else None
-
-    # -- mapping work package -> To-Do fields -------------------------
-    def todo_fields(self, wp: WorkPackage) -> dict:
-        header = f"OpenProject #{wp.id}"
-        if wp.project:
-            header += f" · {wp.project}"
-        notes = f"{header}\n{wp.url}"
-        description = wp.description.strip()
-        if description:
-            if len(description) > MAX_NOTES_DESCRIPTION:
-                description = description[:MAX_NOTES_DESCRIPTION].rstrip() + "…"
-            notes += f"\n\n{description}"
-        priority = self.cfg.priority_map.get((wp.priority or "").lower(), 1)
-        return {
-            "text": wp.subject,
-            "notes": notes,
-            "date": wp.due_date,
-            "priority": priority,
-        }
-
-    @staticmethod
-    def _changed_fields(task: dict, wanted: dict) -> dict:
-        changes = {}
-        for key, value in wanted.items():
-            current = task.get(key)
-            if key == "date":
-                current = current[:10] if current else None
-                value = value[:10] if value else None
-            elif key == "priority":
-                current = float(current) if current is not None else None
-                value = float(value)
-            elif key in ("text", "notes"):
-                current = (current or "").strip()
-                value = (value or "").strip()
-            if current != value:
-                changes[key] = wanted[key]
-        return changes
+    def _label(self, wp: WorkPackage) -> str:
+        return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
 
     # -- main loop -----------------------------------------------------
     def run(self) -> SyncResult:
@@ -124,125 +83,124 @@ class Syncer:
             filters=self.cfg.openproject_filters, project=self.cfg.openproject_project
         )
         open_by_id = {wp.id: wp for wp in open_wps}
+        log.info("OpenProject: %d open work packages", len(open_by_id))
 
-        active: dict[int, dict] = {}
-        for task in self.hab.todos():
-            wp_id = self.linked_id(task)
-            if wp_id is not None:
-                active[wp_id] = task
-        completed: dict[int, dict] = {}
-        for task in self.hab.completed_todos():
-            wp_id = self.linked_id(task)
-            if wp_id is not None and wp_id not in active:
-                completed[wp_id] = task
-
-        log.info(
-            "OpenProject: %d open work packages; Habitica: %d linked active, %d linked completed",
-            len(open_by_id), len(active), len(completed),
-        )
+        active: dict[str, dict[int, dict]] = {}
+        completed: dict[str, dict[int, dict]] = {}
+        usable: list[Target] = []
+        for t in self.targets:
+            try:
+                active[t.name], completed[t.name] = t.linked_tasks()
+            except ApiError as e:
+                self._error(result, f"{t.name}: could not list tasks, skipping it this run: {e}")
+                continue
+            usable.append(t)
+            log.info(
+                "%s: %d linked open, %d linked completed",
+                t.name, len(active[t.name]), len(completed[t.name]),
+            )
 
         for wp in open_wps:
-            try:
-                if wp.id in active:
-                    self._update(wp, active[wp.id], result)
-                elif wp.id in completed:
-                    self._close_in_openproject(wp, completed[wp.id], result)
-                else:
-                    self._create(wp, result)
-            except ApiError as e:
-                self._error(result, f"work package #{wp.id}: {e}")
+            done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
+            if not done_in:
+                for t in usable:
+                    try:
+                        found = self._sync_open(t, wp, active[t.name].get(wp.id), result)
+                    except ApiError as e:
+                        self._error(result, f"{t.name}, work package #{wp.id}: {e}")
+                        continue
+                    if found is not None:
+                        done_in[t.name] = found
+            if done_in:
+                self._finish_from_target(wp, done_in, usable, active, result)
 
-        for wp_id, task in active.items():
-            if wp_id in open_by_id:
-                continue
-            try:
-                self._handle_no_longer_open(wp_id, task, result)
-            except ApiError as e:
-                self._error(result, f"work package #{wp_id}: {e}")
+        for t in usable:
+            for wp_id, task in active[t.name].items():
+                if wp_id in open_by_id:
+                    continue
+                try:
+                    self._handle_no_longer_open(t, wp_id, task, result)
+                except ApiError as e:
+                    self._error(result, f"{t.name}, work package #{wp_id}: {e}")
 
         return result
 
     # -- actions -------------------------------------------------------
-    def _create(self, wp: WorkPackage, result: SyncResult) -> None:
-        fields = {**self.todo_fields(wp), "alias": self.alias_for(wp.id)}
-        if not fields["date"]:
-            del fields["date"]
-        if self.cfg.log_task_titles:
-            log.info("Create To-Do for #%d %r", wp.id, wp.subject)
-        else:
-            log.info("Create To-Do for #%d", wp.id)
-        if not self.dry_run:
-            try:
-                self.hab.create_todo(**fields)
-            except ApiError as e:
-                # The alias may still belong to an older To-Do that is not in the
-                # "recently completed" list Habitica returns. Look it up directly.
-                existing = self.hab.get_task(fields["alias"]) if e.status == 400 else None
-                if existing is None:
-                    raise
-                if existing.get("completed"):
-                    self._close_in_openproject(wp, existing, result)
-                else:
-                    self._update(wp, existing, result)
-                return
-        result.created.append(wp.id)
+    def _sync_open(self, t: Target, wp: WorkPackage, task: dict | None, result: SyncResult) -> dict | None:
+        """Create or update the task. Returns a completed linked task if one turns up."""
+        if task is not None:
+            changes = t.changes(task, wp)
+            if changes:
+                log.info("%s: update task for #%d (%s)", t.name, wp.id, ", ".join(sorted(changes)))
+                if not self.dry_run:
+                    t.update(task, changes)
+                result.updated[t.name].append(wp.id)
+            return None
+        log.info("%s: create task for %s", t.name, self._label(wp))
+        if self.dry_run:
+            result.created[t.name].append(wp.id)
+            return None
+        found = t.create(wp)
+        if found is None:
+            result.created[t.name].append(wp.id)
+        return found
 
-    def _update(self, wp: WorkPackage, task: dict, result: SyncResult) -> None:
-        changes = self._changed_fields(task, self.todo_fields(wp))
-        if not changes:
-            return
-        log.info("Update To-Do for #%d (%s)", wp.id, ", ".join(sorted(changes)))
-        if not self.dry_run:
-            self.hab.update_task(task["id"], **changes)
-        result.updated.append(wp.id)
-
-    def _close_in_openproject(self, wp: WorkPackage, task: dict, result: SyncResult) -> None:
+    def _finish_from_target(self, wp, done_in, usable, active, result) -> None:
+        """A task was completed in a target: close the work package, then finish the others."""
         status = self.op.status_by_name(self.cfg.openproject_done_status)
         if status is None:
-            raise ApiError(
-                "OpenProject", 0,
-                f"status {self.cfg.openproject_done_status!r} not found; set OPENPROJECT_DONE_STATUS",
+            self._error(
+                result,
+                f"work package #{wp.id}: status {self.cfg.openproject_done_status!r} not found; "
+                "set OPENPROJECT_DONE_STATUS",
             )
-        log.info("To-Do checked off in Habitica -> set #%d to %r", wp.id, status["name"])
+            return
+        names = ", ".join(sorted(done_in))
+        log.info("Task completed in %s -> set #%d to %r", names, wp.id, status["name"])
         if not self.dry_run:
-            self.op.set_status(wp, status["_links"]["self"]["href"])
+            try:
+                self.op.set_status(wp, status["_links"]["self"]["href"])
+            except ApiError as e:
+                # Leave the tasks linked so the next run tries again.
+                self._error(result, f"work package #{wp.id}: {e}")
+                return
             if self.cfg.comment_on_close:
                 try:
-                    self.op.add_comment(wp.id, "Completed in Habitica (synced by task-connect).")
+                    self.op.add_comment(wp.id, f"Completed in {names} (synced by task-connect).")
                 except ApiError as e:
                     log.warning("Could not comment on #%d: %s", wp.id, e)
-            self._archive(task)
         result.closed_in_openproject.append(wp.id)
 
-    def _handle_no_longer_open(self, wp_id: int, task: dict, result: SyncResult) -> None:
-        wp = self.op.get_work_package(wp_id)
+        for t in usable:
+            try:
+                if t.name in done_in:
+                    if not self.dry_run:
+                        t.archive(done_in[t.name])
+                elif wp.id in active[t.name]:
+                    self._complete(t, wp.id, active[t.name].pop(wp.id), result)
+            except ApiError as e:
+                self._error(result, f"{t.name}, work package #{wp.id}: {e}")
+
+    def _handle_no_longer_open(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
+        if wp_id not in self._wp_cache:
+            self._wp_cache[wp_id] = self.op.get_work_package(wp_id)
+        wp = self._wp_cache[wp_id]
         if wp is not None and self.op.is_closed(wp):
-            if self.cfg.score_on_openproject_close:
-                log.info("#%d closed in OpenProject -> check off To-Do", wp_id)
-                if not self.dry_run:
-                    self.hab.score_up(task["id"])
-                    self._archive(task)
-                result.completed_in_habitica.append(wp_id)
-            else:
-                log.info("#%d closed in OpenProject -> delete To-Do", wp_id)
-                if not self.dry_run:
-                    self.hab.delete_task(task["id"])
-                result.removed_from_habitica.append(wp_id)
+            log.info("#%d closed in OpenProject -> complete %s task", wp_id, t.name)
+            self._complete(t, wp_id, task, result)
             return
-
         reason = "deleted" if wp is None else "no longer matches the filter"
-        log.info("#%d %s -> delete To-Do", wp_id, reason)
+        log.info("#%d %s -> delete %s task", wp_id, reason, t.name)
         if not self.dry_run:
-            self.hab.delete_task(task["id"])
-        result.removed_from_habitica.append(wp_id)
+            t.delete(task)
+        result.removed[t.name].append(wp_id)
 
-    def _archive(self, task: dict) -> None:
-        """Free the alias so a reopened work package gets a new To-Do."""
-        alias = f"{task['alias']}-done-{int(time.time())}"
-        try:
-            self.hab.update_task(task["id"], alias=alias)
-        except ApiError as e:
-            log.warning("Could not rename alias of To-Do %s: %s", task["id"], e)
+    def _complete(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
+        if self.dry_run:
+            result.completed[t.name].append(wp_id)
+            return
+        outcome = t.complete(task)
+        (result.removed if outcome == "removed" else result.completed)[t.name].append(wp_id)
 
     def _error(self, result: SyncResult, message: str) -> None:
         log.error(message)

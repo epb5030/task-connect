@@ -7,23 +7,41 @@ import logging
 import sys
 import time
 
-from .config import Config, ConfigError, load_dotenv
+from .config import Config, ConfigError, _env, load_dotenv
+from .google_auth import run_consent_flow
+from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
 from .http import ApiError
 from .openproject import OpenProjectClient
 from .sync import Syncer
+from .targets import GoogleTasksTarget, HabiticaTarget, Target
 
 log = logging.getLogger("task_connect")
 
 
-def build(config: Config) -> tuple[OpenProjectClient, HabiticaClient]:
+def build(config: Config) -> tuple[OpenProjectClient, list[Target]]:
     op = OpenProjectClient(config.openproject_url, config.openproject_api_key)
-    hab = HabiticaClient(config.habitica_user_id, config.habitica_api_token, config.habitica_url)
-    return op, hab
+    targets: list[Target] = []
+    if config.habitica_enabled:
+        hab = HabiticaClient(config.habitica_user_id, config.habitica_api_token, config.habitica_url)
+        targets.append(
+            HabiticaTarget(
+                hab,
+                alias_prefix=config.alias_prefix,
+                priority_map=config.priority_map,
+                score_on_close=config.score_on_openproject_close,
+            )
+        )
+    if config.google_enabled:
+        google = GoogleTasksClient(
+            config.google_client_id, config.google_client_secret, config.google_refresh_token
+        )
+        targets.append(GoogleTasksTarget(google, list_title=config.google_tasklist))
+    return op, targets
 
 
 def cmd_check(config: Config) -> int:
-    op, hab = build(config)
+    op, targets = build(config)
     ok = True
     try:
         me = op.me()
@@ -40,19 +58,18 @@ def cmd_check(config: Config) -> int:
     except ApiError as e:
         print(f"OpenProject: FAILED - {e}")
         ok = False
-    try:
-        user = hab.me()
-        name = (user.get("profile") or {}).get("name") or "?"
-        print(f"Habitica: signed in as {name}")
-    except ApiError as e:
-        print(f"Habitica: FAILED - {e}")
-        ok = False
+    for t in targets:
+        try:
+            print(t.check())
+        except ApiError as e:
+            print(f"{t.name}: FAILED - {e}")
+            ok = False
     return 0 if ok else 1
 
 
 def cmd_sync(config: Config, dry_run: bool) -> int:
-    op, hab = build(config)
-    result = Syncer(config, op, hab, dry_run=dry_run).run()
+    op, targets = build(config)
+    result = Syncer(config, op, targets, dry_run=dry_run).run()
     prefix = "[dry run] " if dry_run else ""
     log.info("%sSync done: %s", prefix, result.summary())
     return 1 if result.errors else 0
@@ -70,15 +87,41 @@ def cmd_watch(config: Config, interval: int, dry_run: bool) -> int:
         time.sleep(interval)
 
 
+def cmd_google_auth() -> int:
+    client_id, client_secret = _env("GOOGLE_CLIENT_ID"), _env("GOOGLE_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        print(
+            "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET first (from a Google Cloud OAuth "
+            "client of type 'Desktop app'). See README > Google Tasks setup.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        token = run_consent_flow(client_id, client_secret)
+    except (ApiError, RuntimeError) as e:
+        print(f"Google sign-in failed: {e}", file=sys.stderr)
+        return 1
+    print(
+        "\nSigned in. Store this refresh token as GOOGLE_REFRESH_TOKEN (in 1Password or .env).\n"
+        "Treat it like a password: it gives access to your Google Tasks.\n"
+    )
+    print(token)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="task-connect", description="Link OpenProject work packages with Habitica To-Dos."
+        prog="task-connect", description="Link OpenProject work packages with Habitica To-Dos and Google Tasks."
     )
     parser.add_argument("--env-file", default=".env", help="path to a .env file (default: .env)")
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("check", help="verify credentials and settings")
+    sub.add_parser(
+        "google-auth",
+        help="one-time: sign in to Google and print a refresh token for GOOGLE_REFRESH_TOKEN",
+    )
     p_sync = sub.add_parser("sync", help="run one sync")
     p_sync.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
     p_watch = sub.add_parser("watch", help="sync repeatedly")
@@ -92,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     load_dotenv(args.env_file)
+    if args.command == "google-auth":
+        return cmd_google_auth()
     try:
         config = Config.from_env()
     except ConfigError as e:

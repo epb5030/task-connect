@@ -45,19 +45,27 @@ jobs:
           OPENPROJECT_API_KEY: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_API_KEY
           HABITICA_USER_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_USER_ID
           HABITICA_API_TOKEN: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/HABITICA_API_TOKEN
+          GOOGLE_CLIENT_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_CLIENT_ID
+          GOOGLE_CLIENT_SECRET: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_CLIENT_SECRET
+          GOOGLE_REFRESH_TOKEN: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/GOOGLE_REFRESH_TOKEN
           TS_OAUTH_CLIENT_ID: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_CLIENT_ID
           TS_OAUTH_SECRET: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/TS_OAUTH_SECRET
           OPENPROJECT_FILTERS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_FILTERS
           OPENPROJECT_DONE_STATUS: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_DONE_STATUS
           LOG_TASK_TITLES: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/LOG_TASK_TITLES
           OPENPROJECT_PROJECT: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/OPENPROJECT_PROJECT
+          GOOGLE_TASKLIST: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/variables/GOOGLE_TASKLIST
       - name: Apply setting defaults
         if: steps.guard.outputs.skip != 'true'
         run: |
           # 1Password drops empty fields, so an optional field holds a placeholder
           # starting with "LEAVE_" (e.g. LEAVE_EMPTY_WHEN_USING_FILTERS) to mean "not set".
+          # (The app ignores LEAVE_ values too; clearing them here also drives the
+          # Tailscale condition below.)
           for name in OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS \
-                      LOG_TASK_TITLES TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET; do
+                      LOG_TASK_TITLES TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
+                      HABITICA_USER_ID HABITICA_API_TOKEN GOOGLE_CLIENT_ID \
+                      GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST; do
             case "${!name}" in
               LEAVE_*) echo "$name=" >> "$GITHUB_ENV"; printf -v "$name" '%s' "" ;;
             esac
