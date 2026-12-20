@@ -66,7 +66,8 @@ Pick one:
 - **GitHub Actions** (no computer needed): `.github/workflows/sync.yml` runs every 15
   minutes. In the repository's *Settings → Secrets and variables → Actions*, add the secrets
   `OPENPROJECT_URL`, `OPENPROJECT_API_KEY`, `HABITICA_USER_ID` and `HABITICA_API_TOKEN`
-  (and optionally the variables `OPENPROJECT_PROJECT`, `OPENPROJECT_DONE_STATUS`).
+  (and optionally the variables `OPENPROJECT_PROJECT`, `OPENPROJECT_FILTERS`,
+  `OPENPROJECT_DONE_STATUS`).
   Until the secrets are set, the workflow skips itself. Your OpenProject instance must be
   reachable from the internet for this option.
   Run logs of a public repository are public, so the workflow leaves work package titles
@@ -96,6 +97,19 @@ Example filter, only work packages assigned to you with a due date:
 ```
 OPENPROJECT_FILTERS=[{"assignee":{"operator":"=","values":["me"]}},{"status":{"operator":"o","values":[]}},{"dueDate":{"operator":"*","values":[]}}]
 ```
+
+Example filter, only projects 3 and 7 (by numeric project ID; leave `OPENPROJECT_PROJECT` empty):
+
+```
+OPENPROJECT_FILTERS=[{"assignee":{"operator":"=","values":["me"]}},{"status":{"operator":"o","values":[]}},{"project":{"operator":"=","values":["3","7"]}}]
+```
+
+To find a project's ID, open `https://<your OpenProject>/api/v3/projects` in your browser while
+signed in: each project is listed with its `id` and `name`.
+
+A filter replaces the default one completely, so keep the `assignee` and `status` parts unless
+you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
+repository variable named `OPENPROJECT_FILTERS`.
 
 ## Notes and limits
 

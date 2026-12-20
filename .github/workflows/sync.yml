@@ -24,6 +24,7 @@ jobs:
       HABITICA_USER_ID: ${{ secrets.HABITICA_USER_ID }}
       HABITICA_API_TOKEN: ${{ secrets.HABITICA_API_TOKEN }}
       OPENPROJECT_PROJECT: ${{ vars.OPENPROJECT_PROJECT }}
+      OPENPROJECT_FILTERS: ${{ vars.OPENPROJECT_FILTERS }}
       OPENPROJECT_DONE_STATUS: ${{ vars.OPENPROJECT_DONE_STATUS || 'Closed' }}
       # Run logs of a public repository are public: keep task titles out of them.
       LOG_TASK_TITLES: ${{ vars.LOG_TASK_TITLES || 'false' }}
