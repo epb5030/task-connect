@@ -53,11 +53,13 @@ jobs:
           tags: tag:ci
       - uses: actions/checkout@v4
         if: steps.guard.outputs.skip != 'true'
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
+      # --locked installs exactly the versions and checksums in uv.lock, and fails
+      # if uv.lock is out of date instead of resolving new versions.
       - if: steps.guard.outputs.skip != 'true'
-        run: pip install .
+        run: uv sync --locked
       - if: steps.guard.outputs.skip != 'true'
-        run: task-connect sync ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: uv run --locked task-connect sync ${{ inputs.dry_run && '--dry-run' || '' }}

@@ -36,9 +36,12 @@ that flows from Habitica to OpenProject.
    ```bash
    git clone https://github.com/epb5030/task-connect.git
    cd task-connect
-   pip install .
+   uv sync --locked       # or: pip install .
    cp .env.example .env   # then fill in the four required values
    ```
+
+   With [uv](https://docs.astral.sh/uv/), the exact versions pinned in `uv.lock` are
+   installed; run the commands below as `uv run task-connect …`. With pip, run them as shown.
 
 3. **Check the connection and settings:**
 
@@ -129,6 +132,9 @@ repository variable named `OPENPROJECT_FILTERS`.
 ## Development
 
 ```bash
-pip install -e ".[dev]"
-pytest
+uv sync --locked --extra dev
+uv run pytest
 ```
+
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`;
+CI installs with `--locked` and fails if the lock file is out of date.
