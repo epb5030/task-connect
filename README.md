@@ -69,7 +69,12 @@ Pick one:
   (and optionally the variables `OPENPROJECT_PROJECT`, `OPENPROJECT_FILTERS`,
   `OPENPROJECT_DONE_STATUS`).
   Until the secrets are set, the workflow skips itself. Your OpenProject instance must be
-  reachable from the internet for this option.
+  reachable from the runner: either on the public internet, or on your Tailscale network.
+  For Tailscale, create an OAuth client (*Settings → OAuth clients*, scope `auth_keys`,
+  tag `tag:ci`), add the secrets `TS_OAUTH_CLIENT_ID` and `TS_OAUTH_SECRET`, and set
+  `OPENPROJECT_URL` to the tailnet address. The workflow then joins your tailnet as a
+  temporary node for each run. Limit `tag:ci` in your Tailscale access rules to the
+  OpenProject host and port.
   Run logs of a public repository are public, so the workflow leaves work package titles
   out of the log (it shows only `#id`); set the variable `LOG_TASK_TITLES=true` to show them.
 

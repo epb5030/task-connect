@@ -36,6 +36,21 @@ jobs:
             echo "Secrets not set; skipping. See README > Run it automatically."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
+          if [ -n "$TS_OAUTH_CLIENT_ID" ]; then
+            echo "tailscale=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      # Optional: join your tailnet for this job when OpenProject is not on the public
+      # internet. Needs a Tailscale OAuth client (scope auth_keys, tag tag:ci); the
+      # ephemeral node is removed when the job ends.
+      - name: Connect to Tailscale
+        if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.tailscale == 'true'
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
       - uses: actions/checkout@v4
         if: steps.guard.outputs.skip != 'true'
       - uses: actions/setup-python@v5
