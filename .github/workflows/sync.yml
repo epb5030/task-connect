@@ -9,6 +9,10 @@ on:
         description: "Dry run (change nothing)"
         type: boolean
         default: false
+      allow_mass_removal:
+        description: "Override the safety brake for this run (only if you changed the filter on purpose)"
+        type: boolean
+        default: false
 
 concurrency:
   group: task-connect-sync
@@ -63,7 +67,8 @@ jobs:
           for name in HABITICA_USER_ID HABITICA_API_TOKEN \
                       GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST \
                       TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
-                      OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES; do
+                      OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES \
+                      MAX_REMOVALS MAX_REMOVAL_PERCENT; do
             value=$(jq -r --arg n "$name" \
               '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
             case "$value" in ""|LEAVE_*) continue ;; esac
@@ -108,4 +113,7 @@ jobs:
       - if: steps.guard.outputs.skip != 'true'
         run: uv sync --locked
       - if: steps.guard.outputs.skip != 'true'
-        run: uv run --locked task-connect sync ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: >-
+          uv run --locked task-connect sync
+          ${{ inputs.dry_run && '--dry-run' || '' }}
+          ${{ inputs.allow_mass_removal && '--allow-mass-removal' || '' }}

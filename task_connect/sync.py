@@ -15,6 +15,14 @@ Rules applied on each run, for every enabled target (Habitica, Google Tasks):
     filter (e.g. reassigned to someone else) -> delete the task
 
 How each target stores the link is described in ``targets.py``.
+
+Safety brake: before anything is written, the run works out which tasks it would
+remove. If that is more than ``MAX_REMOVALS`` work packages, or more than
+``MAX_REMOVAL_PERCENT`` of the linked ones, or OpenProject returned no open work
+packages at all while tasks would be removed, the run stops without writing
+anything (raises ``SafetyBrakeError``). That protects against a mistyped filter or
+project, which would otherwise make every linked task look "no longer matching".
+``allow_mass_removal`` lets one run through on purpose.
 """
 
 from __future__ import annotations
@@ -29,6 +37,14 @@ from .openproject import OpenProjectClient, WorkPackage
 from .targets import Target
 
 log = logging.getLogger(__name__)
+
+# The percentage limit only applies from this many removals on, so removing
+# 1 of 2 linked tasks is not treated as a mass removal.
+PERCENT_RULE_MIN_REMOVALS = 3
+
+
+class SafetyBrakeError(Exception):
+    """The run would remove too many tasks; nothing was written."""
 
 
 def _per_target() -> defaultdict:
@@ -65,11 +81,13 @@ class Syncer:
         openproject: OpenProjectClient,
         targets: list[Target],
         dry_run: bool = False,
+        allow_mass_removal: bool = False,
     ):
         self.cfg = config
         self.op = openproject
         self.targets = targets
         self.dry_run = dry_run
+        self.allow_mass_removal = allow_mass_removal
         self._wp_cache: dict[int, WorkPackage | None] = {}
 
     def _label(self, wp: WorkPackage) -> str:
@@ -100,6 +118,9 @@ class Syncer:
                 t.name, len(active[t.name]), len(completed[t.name]),
             )
 
+        # Nothing has been written yet: check the planned removals first.
+        self._check_safety_brake(open_wps, usable, active)
+
         for wp in open_wps:
             done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
             if not done_in:
@@ -124,6 +145,56 @@ class Syncer:
                     self._error(result, f"{t.name}, work package #{wp_id}: {e}")
 
         return result
+
+    # -- safety brake --------------------------------------------------
+    def _lookup(self, wp_id: int) -> WorkPackage | None:
+        if wp_id not in self._wp_cache:
+            self._wp_cache[wp_id] = self.op.get_work_package(wp_id)
+        return self._wp_cache[wp_id]
+
+    def _planned_removals(self, open_ids: set[int], usable: list[Target], active) -> set[int]:
+        """Work package ids whose tasks this run would delete (closed ones are completions)."""
+        removals: set[int] = set()
+        for t in usable:
+            for wp_id in active[t.name]:
+                if wp_id in open_ids or wp_id in removals:
+                    continue
+                try:
+                    wp = self._lookup(wp_id)
+                except ApiError:
+                    continue  # unknown for now; the item is reported as an error later
+                if wp is None or not self.op.is_closed(wp):
+                    removals.add(wp_id)
+        return removals
+
+    def _check_safety_brake(self, open_wps: list[WorkPackage], usable: list[Target], active) -> None:
+        open_ids = {wp.id for wp in open_wps}
+        linked = set().union(*(active[t.name].keys() for t in usable)) if usable else set()
+        removals = self._planned_removals(open_ids, usable, active)
+        if not removals:
+            return
+        share = 100 * len(removals) / len(linked)
+        reasons = []
+        if not open_wps:
+            reasons.append("OpenProject returned no open work packages")
+        if len(removals) > self.cfg.max_removals:
+            reasons.append(f"more than MAX_REMOVALS={self.cfg.max_removals}")
+        if len(removals) >= PERCENT_RULE_MIN_REMOVALS and share > self.cfg.max_removal_percent:
+            reasons.append(f"more than MAX_REMOVAL_PERCENT={self.cfg.max_removal_percent:g}%")
+        if not reasons:
+            return
+        summary = (
+            f"this run would remove the tasks of {len(removals)} of {len(linked)} linked "
+            f"work packages ({share:.0f}%): " + "; ".join(reasons)
+        )
+        if self.allow_mass_removal:
+            log.warning("Safety brake overridden: %s", summary)
+            return
+        raise SafetyBrakeError(
+            f"Safety brake: {summary}. Nothing was changed. This usually means "
+            "OPENPROJECT_FILTERS or OPENPROJECT_PROJECT is wrong, or OpenProject access "
+            "changed. If you meant it, run once with --allow-mass-removal."
+        )
 
     # -- actions -------------------------------------------------------
     def _sync_open(self, t: Target, wp: WorkPackage, task: dict | None, result: SyncResult) -> dict | None:
@@ -182,9 +253,7 @@ class Syncer:
                 self._error(result, f"{t.name}, work package #{wp.id}: {e}")
 
     def _handle_no_longer_open(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
-        if wp_id not in self._wp_cache:
-            self._wp_cache[wp_id] = self.op.get_work_package(wp_id)
-        wp = self._wp_cache[wp_id]
+        wp = self._lookup(wp_id)
         if wp is not None and self.op.is_closed(wp):
             log.info("#%d closed in OpenProject -> complete %s task", wp_id, t.name)
             self._complete(t, wp_id, task, result)

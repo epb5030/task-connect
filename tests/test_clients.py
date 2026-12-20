@@ -214,7 +214,7 @@ BASE_ENV = {"OPENPROJECT_URL": "https://op.example", "OPENPROJECT_API_KEY": "k"}
 ALL_KEYS = [
     "OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
-    "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS",
+    "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
 ]
 
 
@@ -256,3 +256,17 @@ def test_config_leave_placeholders_count_as_unset(monkeypatch):
     cfg = Config.from_env()
     assert not cfg.google_enabled and cfg.habitica_enabled
     assert cfg.openproject_project is None and cfg.openproject_filters is None
+
+
+def test_config_safety_brake_limits(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "MAX_REMOVALS": "25", "MAX_REMOVAL_PERCENT": "50"})
+    cfg = Config.from_env()
+    assert (cfg.max_removals, cfg.max_removal_percent) == (25, 50)
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"})
+    cfg = Config.from_env()
+    assert (cfg.max_removals, cfg.max_removal_percent) == (10, 30)
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "MAX_REMOVAL_PERCENT": "150"})
+    with pytest.raises(ConfigError, match="MAX_REMOVAL_PERCENT"):
+        Config.from_env()

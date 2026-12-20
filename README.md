@@ -139,6 +139,8 @@ The workflow reads its settings from one 1Password item through a
    | `LOG_TASK_TITLES` | `variables` | `true`/`false`; default `false` |
    | `OPENPROJECT_PROJECT` | `variables` | One project; default: all projects |
    | `GOOGLE_TASKLIST` | `variables` | Google task list name; default `OpenProject` |
+   | `MAX_REMOVALS` | `variables` | Safety brake limit; default `10` |
+   | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -200,6 +202,8 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed from a task app |
 | `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log |
+| `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
+| `MAX_REMOVAL_PERCENT` | `30` | Safety brake: most share of linked work packages one run may remove (from 3 removals on) |
 | `ALIAS_PREFIX` | `op` | Change if you link more than one OpenProject instance |
 
 Example filter, only work packages assigned to you with a due date:
@@ -221,6 +225,30 @@ A filter replaces the default one completely, so keep the `assignee` and `status
 you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
 repository variable named `OPENPROJECT_FILTERS`.
 
+## Safety brake
+
+Tasks are removed when their work package is deleted or **no longer matches the filter**. So
+a mistyped `OPENPROJECT_FILTERS` or `OPENPROJECT_PROJECT` could make every linked task look
+unmatched. To stop that from wiping your task apps, each run first works out what it would
+remove, and **stops without changing anything** when any of these is true:
+
+- it would remove the tasks of more than `MAX_REMOVALS` work packages (default 10);
+- it would remove more than `MAX_REMOVAL_PERCENT` of the linked work packages (default 30%,
+  counted from 3 removals on, so removing 1 of 2 is fine);
+- OpenProject returned **no** open work packages, but tasks would be removed.
+
+Work packages that were **closed** don't count: their tasks are completed, not removed. A
+work package counts once, however many apps it is in.
+
+**When it stops a run** (exit code 3, and the GitHub Action fails, so GitHub emails you):
+
+1. Check your filter, project and OpenProject access, and run `task-connect sync --dry-run`
+   to see what it would do.
+2. If the removals are what you want (you changed the filter on purpose), run once with
+   `task-connect sync --allow-mass-removal`, or in the Action: *Run workflow* → tick
+   **Override the safety brake**. `watch` never overrides it.
+3. To change the limits for good, set `MAX_REMOVALS` / `MAX_REMOVAL_PERCENT`.
+
 ## Notes and limits
 
 - If the OpenProject workflow does not allow moving a work package straight to the done
@@ -228,8 +256,6 @@ repository variable named `OPENPROJECT_FILTERS`.
   tries again next run. Pick an allowed status with `OPENPROJECT_DONE_STATUS`.
 - Habitica allows about 30 API requests per minute. The tool waits and retries when it is
   rate limited, so a first sync with many work packages can take a minute or two.
-- Changing the filter so that a work package no longer matches removes its To-Do. Run with
-  `--dry-run` after changing filters.
 
 ## Development
 

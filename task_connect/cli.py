@@ -13,7 +13,7 @@ from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
 from .http import ApiError
 from .openproject import OpenProjectClient
-from .sync import Syncer
+from .sync import SafetyBrakeError, Syncer
 from .targets import GoogleTasksTarget, HabiticaTarget, Target
 
 log = logging.getLogger("task_connect")
@@ -67,9 +67,11 @@ def cmd_check(config: Config) -> int:
     return 0 if ok else 1
 
 
-def cmd_sync(config: Config, dry_run: bool) -> int:
+def cmd_sync(config: Config, dry_run: bool, allow_mass_removal: bool = False) -> int:
     op, targets = build(config)
-    result = Syncer(config, op, targets, dry_run=dry_run).run()
+    result = Syncer(
+        config, op, targets, dry_run=dry_run, allow_mass_removal=allow_mass_removal
+    ).run()
     prefix = "[dry run] " if dry_run else ""
     log.info("%sSync done: %s", prefix, result.summary())
     return 1 if result.errors else 0
@@ -80,6 +82,9 @@ def cmd_watch(config: Config, interval: int, dry_run: bool) -> int:
     while True:
         try:
             cmd_sync(config, dry_run)
+        except SafetyBrakeError as e:
+            # No override in watch mode: fix the settings, or run `sync --allow-mass-removal` once.
+            log.error("%s", e)
         except ApiError as e:
             log.error("Sync failed: %s", e)
         except Exception:  # keep the watcher alive on unexpected errors
@@ -124,6 +129,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_sync = sub.add_parser("sync", help="run one sync")
     p_sync.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+    p_sync.add_argument(
+        "--allow-mass-removal",
+        action="store_true",
+        help="let this run remove more tasks than the safety brake allows (MAX_REMOVALS / MAX_REMOVAL_PERCENT)",
+    )
     p_watch = sub.add_parser("watch", help="sync repeatedly")
     p_watch.add_argument("--interval", type=int, default=300, help="seconds between syncs (default 300)")
     p_watch.add_argument("--dry-run", action="store_true")
@@ -147,9 +157,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check":
             return cmd_check(config)
         if args.command == "sync":
-            return cmd_sync(config, args.dry_run)
+            return cmd_sync(config, args.dry_run, args.allow_mass_removal)
         if args.command == "watch":
             return cmd_watch(config, max(args.interval, 60), args.dry_run)
+    except SafetyBrakeError as e:
+        log.error("%s", e)
+        return 3
     except ApiError as e:
         log.error("%s", e)
         return 1

@@ -60,6 +60,9 @@ class Config:
     score_on_openproject_close: bool = True
     comment_on_close: bool = True
     log_task_titles: bool = True
+    # Safety brake (see sync.py)
+    max_removals: int = 10
+    max_removal_percent: float = 30
 
     @property
     def habitica_enabled(self) -> bool:
@@ -106,6 +109,14 @@ class Config:
                 raise ConfigError(f"PRIORITY_MAP is not valid JSON: {e}") from e
             priority_map.update({str(k).lower(): float(v) for k, v in custom.items()})
 
+        try:
+            max_removals = int(_env("MAX_REMOVALS", "10"))
+            max_removal_percent = float(_env("MAX_REMOVAL_PERCENT", "30"))
+        except ValueError as e:
+            raise ConfigError(f"MAX_REMOVALS / MAX_REMOVAL_PERCENT must be numbers: {e}") from e
+        if max_removals < 0 or not 0 <= max_removal_percent <= 100:
+            raise ConfigError("MAX_REMOVALS must be >= 0 and MAX_REMOVAL_PERCENT between 0 and 100")
+
         alias_prefix = _env("ALIAS_PREFIX", "op").strip()
         if not alias_prefix or not all(c.isalnum() or c in "-_" for c in alias_prefix):
             raise ConfigError("ALIAS_PREFIX may only contain letters, digits, '-' and '_'")
@@ -128,6 +139,8 @@ class Config:
             score_on_openproject_close=_bool(_env("SCORE_ON_OPENPROJECT_CLOSE", "true")),
             comment_on_close=_bool(_env("COMMENT_ON_CLOSE", "true")),
             log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
+            max_removals=max_removals,
+            max_removal_percent=max_removal_percent,
         )
 
 

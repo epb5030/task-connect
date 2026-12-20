@@ -5,7 +5,7 @@ import pytest
 from task_connect.config import Config
 from task_connect.http import ApiError
 from task_connect.openproject import WorkPackage
-from task_connect.sync import Syncer
+from task_connect.sync import SafetyBrakeError, Syncer
 from task_connect.targets import GoogleTasksTarget, HabiticaTarget
 
 OPEN = "/api/v3/statuses/1"
@@ -156,13 +156,13 @@ def hab_target(hab, cfg):
     return HabiticaTarget(hab, cfg.alias_prefix, cfg.priority_map, cfg.score_on_openproject_close)
 
 
-def run(cfg, op, hab=None, google=None, dry_run=False):
+def run(cfg, op, hab=None, google=None, dry_run=False, allow_mass_removal=False):
     targets = []
     if hab is not None:
         targets.append(hab_target(hab, cfg))
     if google is not None:
         targets.append(GoogleTasksTarget(google))
-    return Syncer(cfg, op, targets, dry_run=dry_run).run()
+    return Syncer(cfg, op, targets, dry_run=dry_run, allow_mass_removal=allow_mass_removal).run()
 
 
 # ------------------------------------------------------------------ Habitica
@@ -225,14 +225,16 @@ def test_closed_in_openproject_deletes_when_scoring_disabled(cfg):
 
 
 def test_deleted_or_reassigned_work_package_removes_todo(cfg):
-    op = FakeOpenProject([], all_wps=[wp(6)])  # 6 is open but no longer matches the filter; 5 is gone
+    # 6 is open but no longer matches the filter; 5 is gone; 9 still matches.
+    op = FakeOpenProject([wp(9)], all_wps=[wp(6), wp(9)])
     hab = FakeHabitica(todos=[
         {"id": "a", "alias": "op-5", "text": "x"},
         {"id": "b", "alias": "op-6", "text": "y"},
+        {"id": "c", "alias": "op-9", "text": "Task"},
     ])
     result = run(cfg, op, hab)
     assert sorted(result.removed[HAB]) == [5, 6]
-    assert hab.tasks == {}
+    assert set(hab.tasks) == {"c"}
 
 
 def test_reopened_work_package_gets_new_todo(cfg):
@@ -431,3 +433,91 @@ def test_one_target_down_does_not_stop_the_other(cfg):
     assert result.created[HAB] == [5]
     assert not result.created[GOO]
     assert any("Google Tasks" in e for e in result.errors)
+
+
+# ------------------------------------------------------------- safety brake
+def linked_todos(ids):
+    return [{"id": f"t{i}", "alias": f"op-{i}", "text": "Task"} for i in ids]
+
+
+def assert_nothing_written(op, hab, google=None):
+    assert hab.created == hab.updated == hab.scored == hab.deleted == []
+    assert op.status_changes == [] and op.comments == []
+    if google is not None:
+        assert google.inserted == google.patched == google.deleted == []
+
+
+def test_brake_empty_filter_result_stops_before_any_write(cfg):
+    """A mistyped filter: OpenProject returns nothing, every linked task looks unmatched."""
+    op = FakeOpenProject([], all_wps=[wp(i) for i in (1, 2)])
+    hab = FakeHabitica(todos=linked_todos([1, 2]))
+    google = FakeGoogle([gtask("g1", 1), gtask("g2", 2)])
+    with pytest.raises(SafetyBrakeError, match="no open work packages") as e:
+        run(cfg, op, hab, google)
+    assert "Nothing was changed" in str(e.value)
+    assert_nothing_written(op, hab, google)
+
+
+def test_brake_absolute_limit(cfg):
+    # 11 of 100 linked work packages would be removed: 11%, but more than MAX_REMOVALS=10.
+    keep = [wp(i) for i in range(1, 90)]
+    op = FakeOpenProject(keep, all_wps=keep + [wp(i) for i in range(90, 101)])
+    hab = FakeHabitica(todos=linked_todos(range(1, 101)))
+    with pytest.raises(SafetyBrakeError, match="MAX_REMOVALS=10"):
+        run(cfg, op, hab)
+    assert_nothing_written(op, hab)
+
+
+def test_brake_percent_limit(cfg):
+    # 3 of 5 (60%) would be removed.
+    op = FakeOpenProject([wp(1), wp(2)], all_wps=[wp(i) for i in range(1, 6)])
+    hab = FakeHabitica(todos=linked_todos(range(1, 6)))
+    with pytest.raises(SafetyBrakeError, match="MAX_REMOVAL_PERCENT=30%"):
+        run(cfg, op, hab)
+
+
+def test_brake_ignores_small_removals(cfg):
+    # 2 of 3 removed (67%) is below the 3-removal minimum for the percent rule.
+    op = FakeOpenProject([wp(1)], all_wps=[wp(i) for i in (1, 2, 3)])
+    hab = FakeHabitica(todos=linked_todos([1, 2, 3]))
+    result = run(cfg, op, hab)
+    assert sorted(result.removed[HAB]) == [2, 3]
+
+
+def test_brake_counts_each_work_package_once_across_apps(cfg):
+    # 2 work packages removed in both apps = 2 removals, not 4.
+    op = FakeOpenProject([wp(1)], all_wps=[wp(i) for i in (1, 2, 3)])
+    hab = FakeHabitica(todos=linked_todos([1, 2, 3]))
+    google = FakeGoogle([gtask(f"g{i}", i) for i in (1, 2, 3)])
+    result = run(cfg, op, hab, google)
+    assert sorted(result.removed[HAB]) == sorted(result.removed[GOO]) == [2, 3]
+
+
+def test_closing_everything_is_not_a_mass_removal(cfg):
+    # All work packages closed in OpenProject: completions, not removals.
+    op = FakeOpenProject([], all_wps=[wp(i, status=CLOSED) for i in range(1, 21)])
+    hab = FakeHabitica(todos=linked_todos(range(1, 21)))
+    result = run(cfg, op, hab)
+    assert len(result.completed[HAB]) == 20 and not result.removed[HAB]
+
+
+def test_brake_override_lets_the_run_through(cfg, caplog):
+    op = FakeOpenProject([], all_wps=[wp(1), wp(2)])
+    hab = FakeHabitica(todos=linked_todos([1, 2]))
+    result = run(cfg, op, hab, allow_mass_removal=True)
+    assert sorted(result.removed[HAB]) == [1, 2]
+    assert "Safety brake overridden" in caplog.text
+
+
+def test_brake_also_applies_to_dry_run(cfg):
+    op = FakeOpenProject([], all_wps=[wp(1)])
+    hab = FakeHabitica(todos=linked_todos([1]))
+    with pytest.raises(SafetyBrakeError):
+        run(cfg, op, hab, dry_run=True)
+
+
+def test_brake_limits_are_configurable(cfg):
+    cfg.max_removals, cfg.max_removal_percent = 100, 100
+    op = FakeOpenProject([wp(1)], all_wps=[wp(i) for i in range(1, 6)])
+    hab = FakeHabitica(todos=linked_todos(range(1, 6)))
+    assert len(run(cfg, op, hab).removed[HAB]) == 4
