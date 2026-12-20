@@ -83,8 +83,10 @@ class Target:
     def delete(self, task: dict) -> None:
         raise NotImplementedError
 
-    def check(self) -> str:
-        """Verify access; returns a line for `task-connect check`."""
+    def check(self, show_names: bool = True) -> str:
+        """Verify access; returns a line for `task-connect check`.
+
+        With show_names=False the line holds no personal details (for public logs)."""
         raise NotImplementedError
 
 
@@ -191,8 +193,10 @@ class HabiticaTarget(Target):
     def delete(self, task):
         self.client.delete_task(task["id"])
 
-    def check(self):
+    def check(self, show_names=True):
         user = self.client.me()
+        if not show_names:
+            return "Habitica: signed in"
         return f"Habitica: signed in as {(user.get('profile') or {}).get('name') or '?'}"
 
 
@@ -288,11 +292,12 @@ class GoogleTasksTarget(Target):
     def delete(self, task):
         self.client.delete_task(self.list_id(), task["id"])
 
-    def check(self):
+    def check(self, show_names=True):
         found = self.client.find_list(self.list_title)
+        name = f" {self.list_title!r}" if show_names else ""
         if found:
-            return f"Google Tasks: signed in; task list {self.list_title!r} found"
-        return f"Google Tasks: signed in; task list {self.list_title!r} will be created on first sync"
+            return f"Google Tasks: signed in; task list{name} found"
+        return f"Google Tasks: signed in; task list{name} will be created on first sync"
 
     @staticmethod
     def _archived_notes(task: dict) -> str:

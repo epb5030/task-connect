@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from task_connect.config import Config
-from task_connect.http import ApiError
+from task_connect.http import ApiError, SignInError
 from task_connect.openproject import WorkPackage
 from task_connect.sync import SafetyBrakeError, Syncer
 from task_connect.targets import GoogleTasksTarget, HabiticaTarget
@@ -521,3 +521,33 @@ def test_brake_limits_are_configurable(cfg):
     op = FakeOpenProject([wp(1)], all_wps=[wp(i) for i in range(1, 6)])
     hab = FakeHabitica(todos=linked_todos(range(1, 6)))
     assert len(run(cfg, op, hab).removed[HAB]) == 4
+
+
+# ------------------------------------------------------- sign-in failures
+def test_expired_google_sign_in_is_one_error_and_habitica_still_syncs(cfg):
+    google = FakeGoogle()
+
+    def signed_out(list_id):
+        raise SignInError("Google", 400, "the Google sign-in has expired")
+
+    google.tasks = signed_out
+    hab = FakeHabitica()
+    result = run(cfg, FakeOpenProject([wp(5), wp(6)]), hab, google)
+    assert result.created[HAB] == [5, 6]
+    assert result.errors == ["Google Tasks was skipped this run. Google sign-in failed: the Google sign-in has expired"]
+
+
+def test_sign_in_failing_mid_run_is_reported_once_and_skips_the_rest(cfg):
+    google = FakeGoogle()
+    calls = []
+
+    def insert(list_id, **fields):
+        calls.append(fields)
+        raise SignInError("Google", 401, "rejected")
+
+    google.insert_task = insert
+    hab = FakeHabitica()
+    result = run(cfg, FakeOpenProject([wp(5), wp(6), wp(7)]), hab, google)
+    assert len(calls) == 1  # no further Google calls after the first rejection
+    assert len(result.errors) == 1 and "Google Tasks was skipped" in result.errors[0]
+    assert result.created[HAB] == [5, 6, 7]

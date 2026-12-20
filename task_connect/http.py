@@ -18,6 +18,14 @@ class ApiError(Exception):
         self.message = message
 
 
+class SignInError(ApiError):
+    """The app rejected our credentials. Retrying won't help until they are fixed."""
+
+    def __init__(self, service: str, status: int, message: str):
+        super().__init__(service, status, message)
+        Exception.__init__(self, f"{service} sign-in failed: {message}")
+
+
 def request_with_retry(
     session: requests.Session,
     method: str,

@@ -93,7 +93,7 @@ on your own computer.
 6. `task-connect check` should now report `Google Tasks: signed in`. The task list
    (`GOOGLE_TASKLIST`, default `OpenProject`) is created on the first sync.
 
-If the token stops working (`refresh token expired or revoked`), run `google-auth` again.
+If the sign-in stops working, see [When a sign-in stops working](#when-a-sign-in-stops-working).
 
 ## Run it automatically
 
@@ -201,7 +201,7 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed from a task app |
-| `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log |
+| `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log, and names in `check` |
 | `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
 | `MAX_REMOVAL_PERCENT` | `30` | Safety brake: most share of linked work packages one run may remove (from 3 removals on) |
 | `ALIAS_PREFIX` | `op` | Change if you link more than one OpenProject instance |
@@ -224,6 +224,25 @@ signed in: each project is listed with its `id` and `name`.
 A filter replaces the default one completely, so keep the `assignee` and `status` parts unless
 you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
 repository variable named `OPENPROJECT_FILTERS`.
+
+## When a sign-in stops working
+
+If an app rejects its sign-in, the sync reports it **once**, skips that app for the rest of
+the run, and keeps syncing the others. The run then fails (in the GitHub Action, GitHub emails
+you). The message says what to fix:
+
+- **Google** (`the Google sign-in has expired or was revoked`): run `task-connect google-auth`
+  on your own computer and store the new refresh token as `GOOGLE_REFRESH_TOKEN`. If this
+  happens about a week after you signed in, your Google OAuth app is still in **Testing**
+  mode, where Google expires sign-ins after 7 days: publish it (*Google Tasks setup*, step 3)
+  first, then sign in again.
+- **Habitica** or **OpenProject**: the API token or user ID was rejected; check the values.
+
+The GitHub Action also runs `task-connect check` **every Monday** (06:41 UTC), which signs in
+to every app and fails if any sign-in is broken, so you hear about it even in weeks with
+nothing to sync. You can run it any time: *Run workflow* → **What to run** → `check`. With
+`LOG_TASK_TITLES` off (the Action default), `check` only says whether each sign-in works and
+leaves out your names and the OpenProject address.
 
 ## Safety brake
 

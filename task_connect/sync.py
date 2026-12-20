@@ -32,7 +32,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .config import Config
-from .http import ApiError
+from .http import ApiError, SignInError
 from .openproject import OpenProjectClient, WorkPackage
 from .targets import Target
 
@@ -89,6 +89,7 @@ class Syncer:
         self.dry_run = dry_run
         self.allow_mass_removal = allow_mass_removal
         self._wp_cache: dict[int, WorkPackage | None] = {}
+        self._signed_out: set[str] = set()  # targets whose sign-in failed this run
 
     def _label(self, wp: WorkPackage) -> str:
         return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
@@ -109,6 +110,9 @@ class Syncer:
         for t in self.targets:
             try:
                 active[t.name], completed[t.name] = t.linked_tasks()
+            except SignInError as e:
+                self._sign_in_failed(t, e, result)
+                continue
             except ApiError as e:
                 self._error(result, f"{t.name}: could not list tasks, skipping it this run: {e}")
                 continue
@@ -125,10 +129,12 @@ class Syncer:
             done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
             if not done_in:
                 for t in usable:
+                    if t.name in self._signed_out:
+                        continue
                     try:
                         found = self._sync_open(t, wp, active[t.name].get(wp.id), result)
                     except ApiError as e:
-                        self._error(result, f"{t.name}, work package #{wp.id}: {e}")
+                        self._item_error(t, wp.id, e, result)
                         continue
                     if found is not None:
                         done_in[t.name] = found
@@ -137,12 +143,12 @@ class Syncer:
 
         for t in usable:
             for wp_id, task in active[t.name].items():
-                if wp_id in open_by_id:
+                if wp_id in open_by_id or t.name in self._signed_out:
                     continue
                 try:
                     self._handle_no_longer_open(t, wp_id, task, result)
                 except ApiError as e:
-                    self._error(result, f"{t.name}, work package #{wp_id}: {e}")
+                    self._item_error(t, wp_id, e, result)
 
         return result
 
@@ -243,6 +249,8 @@ class Syncer:
         result.closed_in_openproject.append(wp.id)
 
         for t in usable:
+            if t.name in self._signed_out:
+                continue
             try:
                 if t.name in done_in:
                     if not self.dry_run:
@@ -250,7 +258,7 @@ class Syncer:
                 elif wp.id in active[t.name]:
                     self._complete(t, wp.id, active[t.name].pop(wp.id), result)
             except ApiError as e:
-                self._error(result, f"{t.name}, work package #{wp.id}: {e}")
+                self._item_error(t, wp.id, e, result)
 
     def _handle_no_longer_open(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
         wp = self._lookup(wp_id)
@@ -270,6 +278,18 @@ class Syncer:
             return
         outcome = t.complete(task)
         (result.removed if outcome == "removed" else result.completed)[t.name].append(wp_id)
+
+    def _item_error(self, t: Target, wp_id: int, e: ApiError, result: SyncResult) -> None:
+        if isinstance(e, SignInError):
+            self._sign_in_failed(t, e, result)
+        else:
+            self._error(result, f"{t.name}, work package #{wp_id}: {e}")
+
+    def _sign_in_failed(self, t: Target, e: SignInError, result: SyncResult) -> None:
+        """Report a rejected sign-in once and leave that app alone for the rest of the run."""
+        if t.name not in self._signed_out:
+            self._signed_out.add(t.name)
+            self._error(result, f"{t.name} was skipped this run. {e}")
 
     def _error(self, result: SyncResult, message: str) -> None:
         log.error(message)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import requests
 
-from .http import ApiError, request_with_retry
+from .http import ApiError, SignInError, request_with_retry
 
 
 class HabiticaClient:
@@ -35,6 +35,11 @@ class HabiticaClient:
             body = resp.json()
         except ValueError:
             body = {}
+        if resp.status_code == 401:
+            raise SignInError(
+                "Habitica", 401,
+                f"{(body.get('message') or 'rejected').rstrip('.')}. Check HABITICA_USER_ID and HABITICA_API_TOKEN.",
+            )
         if not resp.ok or body.get("success") is False:
             raise ApiError("Habitica", resp.status_code, body.get("message") or resp.text)
         return body.get("data")

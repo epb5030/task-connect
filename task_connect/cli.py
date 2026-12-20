@@ -42,10 +42,16 @@ def build(config: Config) -> tuple[OpenProjectClient, list[Target]]:
 
 def cmd_check(config: Config) -> int:
     op, targets = build(config)
+    # In public logs (LOG_TASK_TITLES=false, the GitHub Action default) leave out names
+    # and the OpenProject address; only say whether each sign-in works.
+    show_names = config.log_task_titles
     ok = True
     try:
         me = op.me()
-        print(f"OpenProject: signed in as {me.get('name')} ({config.openproject_url})")
+        if show_names:
+            print(f"OpenProject: signed in as {me.get('name')} ({config.openproject_url})")
+        else:
+            print("OpenProject: signed in")
         status = op.status_by_name(config.openproject_done_status)
         if status:
             print(f"OpenProject: done status {status['name']!r} found")
@@ -60,7 +66,7 @@ def cmd_check(config: Config) -> int:
         ok = False
     for t in targets:
         try:
-            print(t.check())
+            print(t.check(show_names=show_names))
         except ApiError as e:
             print(f"{t.name}: FAILED - {e}")
             ok = False

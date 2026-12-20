@@ -6,12 +6,18 @@ import time
 
 import requests
 
-from .http import ApiError, request_with_retry
+from .http import ApiError, SignInError, request_with_retry
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 API_URL = "https://tasks.googleapis.com/tasks/v1"
 SCOPE = "https://www.googleapis.com/auth/tasks"
+
+SIGN_IN_EXPIRED = (
+    "the Google sign-in has expired or was revoked. Run `task-connect google-auth` on your "
+    "own computer and store the new refresh token as GOOGLE_REFRESH_TOKEN. "
+    "If this happens about a week after you signed in, your Google OAuth app is probably still in Testing mode, where Google expires sign-ins after 7 days: publish it (README > Google Tasks setup, step 3), then sign in again."
+)
 
 
 class GoogleTasksClient:
@@ -49,9 +55,11 @@ class GoogleTasksClient:
                 error = body.get("error", "")
                 message = body.get("error_description") or error or resp.text
                 if error == "invalid_grant":
-                    message = (
-                        "refresh token expired or revoked; run `task-connect google-auth` "
-                        "again and update GOOGLE_REFRESH_TOKEN"
+                    raise SignInError("Google", resp.status_code, SIGN_IN_EXPIRED)
+                if error in ("invalid_client", "unauthorized_client"):
+                    raise SignInError(
+                        "Google", resp.status_code,
+                        f"{str(message).rstrip('.')}. Check GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
                     )
                 raise ApiError("Google", resp.status_code, message)
             self._access_token = body["access_token"]
@@ -72,6 +80,8 @@ class GoogleTasksClient:
             if resp.status_code == 401 and attempt == 1:
                 continue  # access token expired early: refresh once and retry
             break
+        if resp.status_code == 401:
+            raise SignInError("Google", 401, "Google rejected a fresh access token. " + SIGN_IN_EXPIRED)
         if resp.status_code == 404:
             return None
         body = _json(resp)

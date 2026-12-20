@@ -10,7 +10,7 @@ import requests
 
 from task_connect.config import Config, ConfigError
 from task_connect.habitica import HabiticaClient
-from task_connect.http import ApiError
+from task_connect.http import ApiError, SignInError
 from task_connect.openproject import OpenProjectClient
 
 
@@ -199,8 +199,43 @@ def test_google_retries_once_with_new_token_on_401():
 
 def test_google_revoked_refresh_token_explains_fix():
     session = FakeSession([FakeResponse(status=400, body={"error": "invalid_grant"})])
-    with pytest.raises(ApiError, match="google-auth"):
+    with pytest.raises(SignInError) as e:
         GoogleTasksClient("c", "s", "r", session=session).task_lists()
+    text = str(e.value)
+    assert text.startswith("Google sign-in failed:")
+    assert "task-connect google-auth" in text and "GOOGLE_REFRESH_TOKEN" in text
+    assert "Testing mode" in text and "7 days" in text
+
+
+def test_google_wrong_client_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"error": "invalid_client", "error_description": "Unauthorized"})])
+    with pytest.raises(SignInError, match="GOOGLE_CLIENT_ID"):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+def test_google_401_after_fresh_token_is_a_sign_in_error():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(status=401, body={"error": {"message": "expired"}}),
+        FakeResponse(body={"access_token": "at2", "expires_in": 3600}),
+        FakeResponse(status=401, body={"error": {"message": "still no"}}),
+    ])
+    with pytest.raises(SignInError):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+def test_habitica_401_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"success": False, "message": "There is no account that uses those credentials."})])
+    with pytest.raises(SignInError) as e:
+        HabiticaClient("u", "t", session=session).todos()
+    assert str(e.value) == ("Habitica sign-in failed: There is no account that uses those credentials. "
+                            "Check HABITICA_USER_ID and HABITICA_API_TOKEN.")
+
+
+def test_openproject_401_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"message": "unauthenticated"})])
+    with pytest.raises(SignInError, match="OPENPROJECT_API_KEY"):
+        OpenProjectClient("https://op.example", "k", session=session).me()
 
 
 def test_google_api_error_message():

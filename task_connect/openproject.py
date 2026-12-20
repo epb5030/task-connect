@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import requests
 
-from .http import ApiError, request_with_retry
+from .http import ApiError, SignInError, request_with_retry
 
 
 @dataclass
@@ -43,6 +43,8 @@ class OpenProjectClient:
     def _request(self, method: str, path: str, **kwargs) -> dict | None:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         resp = request_with_retry(self.session, method, url, service="OpenProject", **kwargs)
+        if resp.status_code == 401:
+            raise SignInError("OpenProject", 401, "the API token was rejected. Check OPENPROJECT_API_KEY.")
         if resp.status_code == 404:
             return None
         if not resp.ok:
