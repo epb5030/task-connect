@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,8 +29,9 @@ def load_dotenv(path: str | os.PathLike = ".env") -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        os.environ[key] = value
-        print(f"Loaded {key}={value} from {p}")
+        if key not in os.environ:
+            os.environ[key] = value
+            print(f"Loaded {key} from {p}", file=sys.stderr)
 
 
 DEFAULT_PRIORITY_MAP = {
