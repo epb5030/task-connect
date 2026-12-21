@@ -1,0 +1,133 @@
+"""Minimal OpenProject API v3 client."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+import requests
+
+from .http import ApiError, SignInError, request_with_retry
+
+
+@dataclass
+class WorkPackage:
+    id: int
+    subject: str
+    description: str
+    due_date: str | None
+    priority: str | None
+    project: str | None
+    status_href: str | None
+    status_name: str | None
+    lock_version: int
+    url: str
+
+
+DEFAULT_FILTERS = [
+    {"assignee": {"operator": "=", "values": ["me"]}},
+    {"status": {"operator": "o", "values": []}},  # "o" = any open status
+]
+
+
+class OpenProjectClient:
+    def __init__(self, base_url: str, api_key: str, session: requests.Session | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.session = session or requests.Session()
+        # OpenProject API tokens use basic auth with the literal user name "apikey".
+        self.session.auth = ("apikey", api_key)
+        self.session.headers.update({"Content-Type": "application/json", "Accept": "application/hal+json"})
+        self._statuses: dict[str, dict] | None = None
+
+    # -- low level -----------------------------------------------------
+    def _request(self, method: str, path: str, **kwargs) -> dict | None:
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        resp = request_with_retry(self.session, method, url, service="OpenProject", **kwargs)
+        if resp.status_code == 401:
+            raise SignInError("OpenProject", 401, "the API token was rejected. Check OPENPROJECT_API_KEY.")
+        if resp.status_code == 404:
+            return None
+        if not resp.ok:
+            try:
+                message = resp.json().get("message", resp.text)
+            except ValueError:
+                message = resp.text
+            raise ApiError("OpenProject", resp.status_code, message)
+        return resp.json() if resp.content else {}
+
+    # -- API -----------------------------------------------------------
+    def me(self) -> dict:
+        data = self._request("GET", "/api/v3/users/me")
+        if data is None:
+            raise ApiError("OpenProject", 404, "users/me not found")
+        return data
+
+    def statuses(self) -> dict[str, dict]:
+        """Map of status href -> status resource."""
+        if self._statuses is None:
+            data = self._request("GET", "/api/v3/statuses") or {}
+            items = data.get("_embedded", {}).get("elements", [])
+            self._statuses = {s["_links"]["self"]["href"]: s for s in items}
+        return self._statuses
+
+    def status_by_name(self, name: str) -> dict | None:
+        for status in self.statuses().values():
+            if status.get("name", "").lower() == name.lower():
+                return status
+        return None
+
+    def is_closed(self, wp: WorkPackage) -> bool:
+        status = self.statuses().get(wp.status_href or "")
+        return bool(status and status.get("isClosed"))
+
+    def list_work_packages(self, filters: list | None = None, project: str | None = None) -> list[WorkPackage]:
+        path = f"/api/v3/projects/{project}/work_packages" if project else "/api/v3/work_packages"
+        filters = filters if filters is not None else DEFAULT_FILTERS
+        page, page_size, results = 1, 100, []
+        while True:
+            data = self._request(
+                "GET",
+                path,
+                params={"filters": json.dumps(filters), "pageSize": page_size, "offset": page},
+            )
+            if data is None:
+                raise ApiError("OpenProject", 404, f"{path} not found (check OPENPROJECT_PROJECT)")
+            elements = data.get("_embedded", {}).get("elements", [])
+            results.extend(self._parse(e) for e in elements)
+            if not elements or len(results) >= data.get("total", 0):
+                return results
+            page += 1
+
+    def get_work_package(self, wp_id: int) -> WorkPackage | None:
+        data = self._request("GET", f"/api/v3/work_packages/{wp_id}")
+        return self._parse(data) if data else None
+
+    def set_status(self, wp: WorkPackage, status_href: str) -> None:
+        self._request(
+            "PATCH",
+            f"/api/v3/work_packages/{wp.id}",
+            json={"lockVersion": wp.lock_version, "_links": {"status": {"href": status_href}}},
+        )
+
+    def add_comment(self, wp_id: int, text: str) -> None:
+        self._request(
+            "POST",
+            f"/api/v3/work_packages/{wp_id}/activities",
+            json={"comment": {"raw": text}},
+        )
+
+    # -- helpers -------------------------------------------------------
+    def _parse(self, data: dict) -> WorkPackage:
+        links = data.get("_links", {})
+        return WorkPackage(
+            id=int(data["id"]),
+            subject=data.get("subject", ""),
+            description=(data.get("description") or {}).get("raw") or "",
+            due_date=data.get("dueDate"),
+            priority=(links.get("priority") or {}).get("title"),
+            project=(links.get("project") or {}).get("title"),
+            status_href=(links.get("status") or {}).get("href"),
+            status_name=(links.get("status") or {}).get("title"),
+            lock_version=int(data.get("lockVersion", 0)),
+            url=f"{self.base_url}/work_packages/{data['id']}",
+        )

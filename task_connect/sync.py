@@ -1,0 +1,296 @@
+"""Two-way link between OpenProject work packages and one or more task apps.
+
+Rules applied on each run, for every enabled target (Habitica, Google Tasks):
+
+  * Open work package with no linked task     -> create a task
+  * Open work package with a linked open task -> update title/notes/due date (and
+                                                 Habitica difficulty)
+  * Open work package whose task was completed in ANY target
+                                              -> set the work package to the "done"
+                                                 status, and complete its task in the
+                                                 other targets
+  * Linked open task whose work package was closed in OpenProject
+                                              -> complete the task
+  * Linked open task whose work package was deleted, or no longer matches the
+    filter (e.g. reassigned to someone else) -> delete the task
+
+How each target stores the link is described in ``targets.py``.
+
+Safety brake: before anything is written, the run works out which tasks it would
+remove. If that is more than ``MAX_REMOVALS`` work packages, or more than
+``MAX_REMOVAL_PERCENT`` of the linked ones, or OpenProject returned no open work
+packages at all while tasks would be removed, the run stops without writing
+anything (raises ``SafetyBrakeError``). That protects against a mistyped filter or
+project, which would otherwise make every linked task look "no longer matching".
+``allow_mass_removal`` lets one run through on purpose.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from .config import Config
+from .http import ApiError, SignInError
+from .openproject import OpenProjectClient, WorkPackage
+from .targets import Target
+
+log = logging.getLogger(__name__)
+
+# The percentage limit only applies from this many removals on, so removing
+# 1 of 2 linked tasks is not treated as a mass removal.
+PERCENT_RULE_MIN_REMOVALS = 3
+
+
+class SafetyBrakeError(Exception):
+    """The run would remove too many tasks; nothing was written."""
+
+
+def _per_target() -> defaultdict:
+    return defaultdict(list)
+
+
+@dataclass
+class SyncResult:
+    # Per target name: work package ids.
+    created: defaultdict = field(default_factory=_per_target)
+    updated: defaultdict = field(default_factory=_per_target)
+    completed: defaultdict = field(default_factory=_per_target)
+    removed: defaultdict = field(default_factory=_per_target)
+    closed_in_openproject: list[int] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        names = sorted(set(self.created) | set(self.updated) | set(self.completed) | set(self.removed))
+        parts = [
+            f"{name}: created {len(self.created[name])}, updated {len(self.updated[name])}, "
+            f"completed {len(self.completed[name])}, removed {len(self.removed[name])}"
+            for name in names
+        ]
+        parts.append(f"closed in OpenProject {len(self.closed_in_openproject)}")
+        if self.errors:
+            parts.append(f"errors {len(self.errors)}")
+        return "; ".join(parts)
+
+
+class Syncer:
+    def __init__(
+        self,
+        config: Config,
+        openproject: OpenProjectClient,
+        targets: list[Target],
+        dry_run: bool = False,
+        allow_mass_removal: bool = False,
+    ):
+        self.cfg = config
+        self.op = openproject
+        self.targets = targets
+        self.dry_run = dry_run
+        self.allow_mass_removal = allow_mass_removal
+        self._wp_cache: dict[int, WorkPackage | None] = {}
+        self._signed_out: set[str] = set()  # targets whose sign-in failed this run
+
+    def _label(self, wp: WorkPackage) -> str:
+        return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
+
+    # -- main loop -----------------------------------------------------
+    def run(self) -> SyncResult:
+        result = SyncResult()
+
+        open_wps = self.op.list_work_packages(
+            filters=self.cfg.openproject_filters, project=self.cfg.openproject_project
+        )
+        open_by_id = {wp.id: wp for wp in open_wps}
+        log.info("OpenProject: %d open work packages", len(open_by_id))
+
+        active: dict[str, dict[int, dict]] = {}
+        completed: dict[str, dict[int, dict]] = {}
+        usable: list[Target] = []
+        for t in self.targets:
+            try:
+                active[t.name], completed[t.name] = t.linked_tasks()
+            except SignInError as e:
+                self._sign_in_failed(t, e, result)
+                continue
+            except ApiError as e:
+                self._error(result, f"{t.name}: could not list tasks, skipping it this run: {e}")
+                continue
+            usable.append(t)
+            log.info(
+                "%s: %d linked open, %d linked completed",
+                t.name, len(active[t.name]), len(completed[t.name]),
+            )
+
+        # Nothing has been written yet: check the planned removals first.
+        self._check_safety_brake(open_wps, usable, active)
+
+        for wp in open_wps:
+            done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
+            if not done_in:
+                for t in usable:
+                    if t.name in self._signed_out:
+                        continue
+                    try:
+                        found = self._sync_open(t, wp, active[t.name].get(wp.id), result)
+                    except ApiError as e:
+                        self._item_error(t, wp.id, e, result)
+                        continue
+                    if found is not None:
+                        done_in[t.name] = found
+            if done_in:
+                self._finish_from_target(wp, done_in, usable, active, result)
+
+        for t in usable:
+            for wp_id, task in active[t.name].items():
+                if wp_id in open_by_id or t.name in self._signed_out:
+                    continue
+                try:
+                    self._handle_no_longer_open(t, wp_id, task, result)
+                except ApiError as e:
+                    self._item_error(t, wp_id, e, result)
+
+        return result
+
+    # -- safety brake --------------------------------------------------
+    def _lookup(self, wp_id: int) -> WorkPackage | None:
+        if wp_id not in self._wp_cache:
+            self._wp_cache[wp_id] = self.op.get_work_package(wp_id)
+        return self._wp_cache[wp_id]
+
+    def _planned_removals(self, open_ids: set[int], usable: list[Target], active) -> set[int]:
+        """Work package ids whose tasks this run would delete (closed ones are completions)."""
+        removals: set[int] = set()
+        for t in usable:
+            for wp_id in active[t.name]:
+                if wp_id in open_ids or wp_id in removals:
+                    continue
+                try:
+                    wp = self._lookup(wp_id)
+                except ApiError:
+                    continue  # unknown for now; the item is reported as an error later
+                if wp is None or not self.op.is_closed(wp):
+                    removals.add(wp_id)
+        return removals
+
+    def _check_safety_brake(self, open_wps: list[WorkPackage], usable: list[Target], active) -> None:
+        open_ids = {wp.id for wp in open_wps}
+        linked = set().union(*(active[t.name].keys() for t in usable)) if usable else set()
+        removals = self._planned_removals(open_ids, usable, active)
+        if not removals:
+            return
+        share = 100 * len(removals) / len(linked)
+        reasons = []
+        if not open_wps:
+            reasons.append("OpenProject returned no open work packages")
+        if len(removals) > self.cfg.max_removals:
+            reasons.append(f"more than MAX_REMOVALS={self.cfg.max_removals}")
+        if len(removals) >= PERCENT_RULE_MIN_REMOVALS and share > self.cfg.max_removal_percent:
+            reasons.append(f"more than MAX_REMOVAL_PERCENT={self.cfg.max_removal_percent:g}%")
+        if not reasons:
+            return
+        summary = (
+            f"this run would remove the tasks of {len(removals)} of {len(linked)} linked "
+            f"work packages ({share:.0f}%): " + "; ".join(reasons)
+        )
+        if self.allow_mass_removal:
+            log.warning("Safety brake overridden: %s", summary)
+            return
+        raise SafetyBrakeError(
+            f"Safety brake: {summary}. Nothing was changed. This usually means "
+            "OPENPROJECT_FILTERS or OPENPROJECT_PROJECT is wrong, or OpenProject access "
+            "changed. If you meant it, run once with --allow-mass-removal."
+        )
+
+    # -- actions -------------------------------------------------------
+    def _sync_open(self, t: Target, wp: WorkPackage, task: dict | None, result: SyncResult) -> dict | None:
+        """Create or update the task. Returns a completed linked task if one turns up."""
+        if task is not None:
+            changes = t.changes(task, wp)
+            if changes:
+                log.info("%s: update task for #%d (%s)", t.name, wp.id, ", ".join(sorted(changes)))
+                if not self.dry_run:
+                    t.update(task, changes)
+                result.updated[t.name].append(wp.id)
+            return None
+        log.info("%s: create task for %s", t.name, self._label(wp))
+        if self.dry_run:
+            result.created[t.name].append(wp.id)
+            return None
+        found = t.create(wp)
+        if found is None:
+            result.created[t.name].append(wp.id)
+        return found
+
+    def _finish_from_target(self, wp, done_in, usable, active, result) -> None:
+        """A task was completed in a target: close the work package, then finish the others."""
+        status = self.op.status_by_name(self.cfg.openproject_done_status)
+        if status is None:
+            self._error(
+                result,
+                f"work package #{wp.id}: status {self.cfg.openproject_done_status!r} not found; "
+                "set OPENPROJECT_DONE_STATUS",
+            )
+            return
+        names = ", ".join(sorted(done_in))
+        log.info("Task completed in %s -> set #%d to %r", names, wp.id, status["name"])
+        if not self.dry_run:
+            try:
+                self.op.set_status(wp, status["_links"]["self"]["href"])
+            except ApiError as e:
+                # Leave the tasks linked so the next run tries again.
+                self._error(result, f"work package #{wp.id}: {e}")
+                return
+            if self.cfg.comment_on_close:
+                try:
+                    self.op.add_comment(wp.id, f"Completed in {names} (synced by task-connect).")
+                except ApiError as e:
+                    log.warning("Could not comment on #%d: %s", wp.id, e)
+        result.closed_in_openproject.append(wp.id)
+
+        for t in usable:
+            if t.name in self._signed_out:
+                continue
+            try:
+                if t.name in done_in:
+                    if not self.dry_run:
+                        t.archive(done_in[t.name])
+                elif wp.id in active[t.name]:
+                    self._complete(t, wp.id, active[t.name].pop(wp.id), result)
+            except ApiError as e:
+                self._item_error(t, wp.id, e, result)
+
+    def _handle_no_longer_open(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
+        wp = self._lookup(wp_id)
+        if wp is not None and self.op.is_closed(wp):
+            log.info("#%d closed in OpenProject -> complete %s task", wp_id, t.name)
+            self._complete(t, wp_id, task, result)
+            return
+        reason = "deleted" if wp is None else "no longer matches the filter"
+        log.info("#%d %s -> delete %s task", wp_id, reason, t.name)
+        if not self.dry_run:
+            t.delete(task)
+        result.removed[t.name].append(wp_id)
+
+    def _complete(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
+        if self.dry_run:
+            result.completed[t.name].append(wp_id)
+            return
+        outcome = t.complete(task)
+        (result.removed if outcome == "removed" else result.completed)[t.name].append(wp_id)
+
+    def _item_error(self, t: Target, wp_id: int, e: ApiError, result: SyncResult) -> None:
+        if isinstance(e, SignInError):
+            self._sign_in_failed(t, e, result)
+        else:
+            self._error(result, f"{t.name}, work package #{wp_id}: {e}")
+
+    def _sign_in_failed(self, t: Target, e: SignInError, result: SyncResult) -> None:
+        """Report a rejected sign-in once and leave that app alone for the rest of the run."""
+        if t.name not in self._signed_out:
+            self._signed_out.add(t.name)
+            self._error(result, f"{t.name} was skipped this run. {e}")
+
+    def _error(self, result: SyncResult, message: str) -> None:
+        log.error(message)
+        result.errors.append(message)

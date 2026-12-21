@@ -1,0 +1,137 @@
+name: Sync OpenProject <-> Habitica
+
+on:
+  schedule:
+    - cron: "*/15 * * * *" # sync every 15 minutes
+    # Weekly sign-in check (Mondays 06:41 UTC): fails, and GitHub emails you, if any app's
+    # sign-in is broken, even in weeks with nothing to sync. Keep in step with WEEKLY_CHECK below.
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "What to run"
+        type: choice
+        options: [sync, check]
+        default: sync
+      dry_run:
+        description: "Dry run (change nothing)"
+        type: boolean
+        default: false
+      allow_mass_removal:
+        description: "Override the safety brake for this run (only if you changed the filter on purpose)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: task-connect-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Every setting is loaded from 1Password at runtime (see README > Run it
+      # automatically). GitHub stores only the service account token, plus the vault
+      # and item names as repository variables.
+      - name: Skip when 1Password is not configured
+        id: guard
+        run: |
+          if [ -z "$OP_SERVICE_ACCOUNT_TOKEN" ] || [ -z "$OP_VAULT" ] || [ -z "$OP_ITEM" ]; then
+            echo "OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT or OP_ITEM not set; skipping. See README > Run it automatically."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT: ${{ vars.OP_VAULT }}
+          OP_ITEM: ${{ vars.OP_ITEM }}
+      # Required settings: the step fails if a field is missing. Loaded values are
+      # masked in the log (shown as ***). Never echo them.
+      - name: Load required settings from 1Password
+        if: steps.guard.outputs.skip != 'true'
+        uses: 1password/load-secrets-action@v5
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OPENPROJECT_URL: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_URL
+          OPENPROJECT_API_KEY: op://${{ vars.OP_VAULT }}/${{ vars.OP_ITEM }}/OPENPROJECT_API_KEY
+      - name: Install 1Password CLI
+        if: steps.guard.outputs.skip != 'true'
+        uses: 1password/install-cli-action@v4
+      # Optional settings: loaded when the item has the field, skipped when it doesn't.
+      # A value that is empty or starts with "LEAVE_" also counts as not set. Fields are
+      # matched by label, in any section (e.g. "variables").
+      - name: Load optional settings from 1Password
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT: ${{ vars.OP_VAULT }}
+          OP_ITEM: ${{ vars.OP_ITEM }}
+        run: |
+          set -euo pipefail
+          item_json=$(op item get "$OP_ITEM" --vault "$OP_VAULT" --reveal --format json)
+          loaded=()
+          for name in HABITICA_USER_ID HABITICA_API_TOKEN \
+                      GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST \
+                      TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
+                      OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES \
+                      MAX_REMOVALS MAX_REMOVAL_PERCENT; do
+            value=$(jq -r --arg n "$name" \
+              '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
+            case "$value" in ""|LEAVE_*) continue ;; esac
+            # Mask every line of the value before it can reach the log.
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+            done <<<"$value"
+            delimiter="EOF_$(openssl rand -hex 16)"
+            { echo "$name<<$delimiter"; echo "$value"; echo "$delimiter"; } >> "$GITHUB_ENV"
+            loaded+=("$name")
+          done
+          echo "Optional settings found: ${loaded[*]:-none}"
+      - name: Apply setting defaults
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          if [ -z "${OPENPROJECT_DONE_STATUS:-}" ]; then
+            echo "OPENPROJECT_DONE_STATUS=Closed" >> "$GITHUB_ENV"
+          fi
+          # Run logs of a public repository are public: keep task titles out of them.
+          if [ -z "${LOG_TASK_TITLES:-}" ]; then
+            echo "LOG_TASK_TITLES=false" >> "$GITHUB_ENV"
+          fi
+      # Optional: join your tailnet for this job when OpenProject is not on the public
+      # internet. Runs when the 1Password item has a TS_OAUTH_CLIENT_ID value. Needs a
+      # Tailscale OAuth client (scope auth_keys, tag tag:ci); the ephemeral node is
+      # removed when the job ends.
+      - name: Connect to Tailscale
+        if: steps.guard.outputs.skip != 'true' && env.TS_OAUTH_CLIENT_ID != ''
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ env.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ env.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+      - uses: astral-sh/setup-uv@v7
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      # --locked installs exactly the versions and checksums in uv.lock, and fails
+      # if uv.lock is out of date instead of resolving new versions.
+      - if: steps.guard.outputs.skip != 'true'
+        run: uv sync --locked
+      - name: Sync, or check the sign-ins
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          WEEKLY_CHECK: ${{ github.event.schedule == '41 6 * * 1' || inputs.command == 'check' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          ALLOW_MASS_REMOVAL: ${{ inputs.allow_mass_removal == true }}
+        run: |
+          if [ "$WEEKLY_CHECK" = "true" ]; then
+            uv run --locked task-connect check
+            exit
+          fi
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ "$ALLOW_MASS_REMOVAL" = "true" ]; then args+=(--allow-mass-removal); fi
+          uv run --locked task-connect sync "${args[@]}"

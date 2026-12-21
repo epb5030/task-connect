@@ -1,0 +1,307 @@
+"""Checks that the API clients send the requests the two APIs expect."""
+
+from __future__ import annotations
+
+import json
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+import requests
+
+from task_connect.config import Config, ConfigError
+from task_connect.habitica import HabiticaClient
+from task_connect.http import ApiError, SignInError
+from task_connect.openproject import OpenProjectClient
+
+
+class FakeResponse:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+        self.content = b"" if body is None else json.dumps(body).encode()
+        self.text = self.content.decode()
+
+    @property
+    def ok(self):
+        return 200 <= self.status_code < 400
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
+
+
+class FakeSession(requests.Session):
+    def __init__(self, responses):
+        super().__init__()
+        self.responses = list(responses)
+        self.calls = []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return self.responses.pop(0)
+
+
+def wp_json(id, status="/api/v3/statuses/1"):
+    return {
+        "id": id,
+        "subject": f"WP {id}",
+        "description": {"raw": "desc"},
+        "dueDate": "2026-12-31",
+        "lockVersion": 2,
+        "_links": {
+            "status": {"href": status, "title": "New"},
+            "priority": {"title": "High"},
+            "project": {"title": "Demo"},
+        },
+    }
+
+
+def test_openproject_lists_with_default_filters_and_pages():
+    session = FakeSession([
+        FakeResponse(body={"total": 2, "_embedded": {"elements": [wp_json(1)]}}),
+        FakeResponse(body={"total": 2, "_embedded": {"elements": [wp_json(2)]}}),
+    ])
+    op = OpenProjectClient("https://op.example/", "secret", session=session)
+    wps = op.list_work_packages()
+    assert [w.id for w in wps] == [1, 2]
+    assert session.auth == ("apikey", "secret")
+    method, url, kwargs = session.calls[0]
+    assert url == "https://op.example/api/v3/work_packages"
+    filters = json.loads(kwargs["params"]["filters"])
+    assert {"assignee": {"operator": "=", "values": ["me"]}} in filters
+    assert session.calls[1][2]["params"]["offset"] == 2
+    w = wps[0]
+    assert (w.priority, w.project, w.due_date, w.lock_version) == ("High", "Demo", "2026-12-31", 2)
+    assert w.url == "https://op.example/work_packages/1"
+
+
+def test_openproject_project_scope_and_status_patch():
+    session = FakeSession([
+        FakeResponse(body={"total": 1, "_embedded": {"elements": [wp_json(9)]}}),
+        FakeResponse(body={}),
+    ])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    [w] = op.list_work_packages(project="demo")
+    assert session.calls[0][1] == "https://op.example/api/v3/projects/demo/work_packages"
+    op.set_status(w, "/api/v3/statuses/12")
+    method, url, kwargs = session.calls[1]
+    assert method == "PATCH" and url.endswith("/work_packages/9")
+    assert kwargs["json"] == {"lockVersion": 2, "_links": {"status": {"href": "/api/v3/statuses/12"}}}
+
+
+def test_openproject_404_returns_none_and_errors_raise():
+    session = FakeSession([
+        FakeResponse(status=404, body={"message": "nope"}),
+        FakeResponse(status=422, body={"message": "Status is invalid"}),
+    ])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    assert op.get_work_package(1) is None
+    with pytest.raises(ApiError, match="Status is invalid"):
+        op.add_comment(1, "hi")
+
+
+def test_habitica_headers_and_create():
+    session = FakeSession([FakeResponse(status=201, body={"success": True, "data": {"id": "t1"}})])
+    hab = HabiticaClient("user-1", "token-1", session=session)
+    task = hab.create_todo(text="Hi", alias="op-1")
+    assert task == {"id": "t1"}
+    assert session.headers["x-api-user"] == "user-1"
+    assert session.headers["x-api-key"] == "token-1"
+    assert session.headers["x-client"] == "user-1-task-connect"
+    method, url, kwargs = session.calls[0]
+    assert (method, url) == ("POST", "https://habitica.com/api/v3/tasks/user")
+    assert kwargs["json"] == {"type": "todo", "text": "Hi", "alias": "op-1"}
+
+
+def test_habitica_retries_on_rate_limit(monkeypatch):
+    monkeypatch.setattr("task_connect.http.time.sleep", lambda s: None)
+    session = FakeSession([
+        FakeResponse(status=429, body={"success": False}, headers={"Retry-After": "5"}),
+        FakeResponse(body={"success": True, "data": []}),
+    ])
+    hab = HabiticaClient("u", "t", session=session)
+    assert hab.todos() == []
+    assert len(session.calls) == 2
+
+
+def test_habitica_error_raises():
+    session = FakeSession([FakeResponse(status=401, body={"success": False, "message": "Missing auth"})])
+    with pytest.raises(ApiError, match="Missing auth"):
+        HabiticaClient("u", "t", session=session).todos()
+
+
+def test_config_from_env(monkeypatch):
+    for k, v in {
+        "OPENPROJECT_URL": "https://op.example/",
+        "OPENPROJECT_API_KEY": "k",
+        "HABITICA_USER_ID": "u",
+        "HABITICA_API_TOKEN": "t",
+        "OPENPROJECT_FILTERS": '[{"status":{"operator":"o","values":[]}}]',
+        "PRIORITY_MAP": '{"High": 2}',
+        "SCORE_ON_OPENPROJECT_CLOSE": "no",
+    }.items():
+        monkeypatch.setenv(k, v)
+    cfg = Config.from_env()
+    assert cfg.openproject_url == "https://op.example"
+    assert cfg.openproject_filters == [{"status": {"operator": "o", "values": []}}]
+    assert cfg.priority_map["high"] == 2
+    assert cfg.score_on_openproject_close is False
+
+
+def test_config_missing(monkeypatch):
+    for k in ("OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(ConfigError, match="OPENPROJECT_URL"):
+        Config.from_env()
+
+
+# -------------------------------------------------------------- Google Tasks
+from task_connect.google_tasks import GoogleTasksClient  # noqa: E402
+
+TOKEN = FakeResponse(body={"access_token": "at1", "expires_in": 3600})
+
+
+def test_google_refreshes_token_and_pages_tasks():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(body={"items": [{"id": "a"}], "nextPageToken": "p2"}),
+        FakeResponse(body={"items": [{"id": "b"}]}),
+    ])
+    g = GoogleTasksClient("cid", "csecret", "rtok", session=session)
+    assert [t["id"] for t in g.tasks("L1")] == ["a", "b"]
+    method, url, kwargs = session.calls[0]
+    assert (method, url) == ("POST", "https://oauth2.googleapis.com/token")
+    assert kwargs["data"]["refresh_token"] == "rtok"
+    _, url, kwargs = session.calls[1]
+    assert url == "https://tasks.googleapis.com/tasks/v1/lists/L1/tasks"
+    assert kwargs["headers"]["Authorization"] == "Bearer at1"
+    assert kwargs["params"]["showCompleted"] == "true" and kwargs["params"]["showHidden"] == "true"
+    assert session.calls[2][2]["params"]["pageToken"] == "p2"
+    assert len([c for c in session.calls if "oauth2" in c[1]]) == 1  # token reused
+
+
+def test_google_retries_once_with_new_token_on_401():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(status=401, body={"error": {"message": "expired"}}),
+        FakeResponse(body={"access_token": "at2", "expires_in": 3600}),
+        FakeResponse(body={"id": "t1"}),
+    ])
+    g = GoogleTasksClient("cid", "cs", "rt", session=session)
+    assert g.patch_task("L1", "t1", status="completed") == {"id": "t1"}
+    method, url, kwargs = session.calls[3]
+    assert method == "PATCH" and url.endswith("/lists/L1/tasks/t1")
+    assert kwargs["headers"]["Authorization"] == "Bearer at2"
+    assert kwargs["json"] == {"status": "completed"}
+
+
+def test_google_revoked_refresh_token_explains_fix():
+    session = FakeSession([FakeResponse(status=400, body={"error": "invalid_grant"})])
+    with pytest.raises(SignInError) as e:
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+    text = str(e.value)
+    assert text.startswith("Google sign-in failed:")
+    assert "task-connect google-auth" in text and "GOOGLE_REFRESH_TOKEN" in text
+    assert "Testing mode" in text and "7 days" in text
+
+
+def test_google_wrong_client_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"error": "invalid_client", "error_description": "Unauthorized"})])
+    with pytest.raises(SignInError, match="GOOGLE_CLIENT_ID"):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+def test_google_401_after_fresh_token_is_a_sign_in_error():
+    session = FakeSession([
+        TOKEN,
+        FakeResponse(status=401, body={"error": {"message": "expired"}}),
+        FakeResponse(body={"access_token": "at2", "expires_in": 3600}),
+        FakeResponse(status=401, body={"error": {"message": "still no"}}),
+    ])
+    with pytest.raises(SignInError):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+def test_habitica_401_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"success": False, "message": "There is no account that uses those credentials."})])
+    with pytest.raises(SignInError) as e:
+        HabiticaClient("u", "t", session=session).todos()
+    assert str(e.value) == ("Habitica sign-in failed: There is no account that uses those credentials. "
+                            "Check HABITICA_USER_ID and HABITICA_API_TOKEN.")
+
+
+def test_openproject_401_is_a_sign_in_error():
+    session = FakeSession([FakeResponse(status=401, body={"message": "unauthenticated"})])
+    with pytest.raises(SignInError, match="OPENPROJECT_API_KEY"):
+        OpenProjectClient("https://op.example", "k", session=session).me()
+
+
+def test_google_api_error_message():
+    session = FakeSession([TOKEN, FakeResponse(status=403, body={"error": {"message": "Tasks API has not been used"}})])
+    with pytest.raises(ApiError, match="Tasks API has not been used"):
+        GoogleTasksClient("c", "s", "r", session=session).task_lists()
+
+
+# ------------------------------------------------------------------- config
+BASE_ENV = {"OPENPROJECT_URL": "https://op.example", "OPENPROJECT_API_KEY": "k"}
+ALL_KEYS = [
+    "OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN",
+    "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
+    "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
+]
+
+
+def set_env(monkeypatch, values):
+    for k in ALL_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    for k, v in values.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_config_google_only(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "GOOGLE_CLIENT_ID": "c", "GOOGLE_CLIENT_SECRET": "s",
+                          "GOOGLE_REFRESH_TOKEN": "r", "GOOGLE_TASKLIST": "Work"})
+    cfg = Config.from_env()
+    assert cfg.google_enabled and not cfg.habitica_enabled
+    assert cfg.google_tasklist == "Work"
+
+
+def test_config_needs_a_target(monkeypatch):
+    set_env(monkeypatch, BASE_ENV)
+    with pytest.raises(ConfigError, match="Nothing to sync to"):
+        Config.from_env()
+
+
+def test_config_incomplete_google(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "GOOGLE_CLIENT_ID": "c"})
+    with pytest.raises(ConfigError, match="GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN not set"):
+        Config.from_env()
+
+
+def test_config_leave_placeholders_count_as_unset(monkeypatch):
+    set_env(monkeypatch, {
+        **BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+        "GOOGLE_CLIENT_ID": "LEAVE_EMPTY", "GOOGLE_CLIENT_SECRET": "LEAVE_EMPTY",
+        "GOOGLE_REFRESH_TOKEN": "LEAVE_EMPTY",
+        "OPENPROJECT_PROJECT": "LEAVE_EMPTY_WHEN_USING_FILTERS", "OPENPROJECT_FILTERS": "LEAVE_EMPTY",
+    })
+    cfg = Config.from_env()
+    assert not cfg.google_enabled and cfg.habitica_enabled
+    assert cfg.openproject_project is None and cfg.openproject_filters is None
+
+
+def test_config_safety_brake_limits(monkeypatch):
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "MAX_REMOVALS": "25", "MAX_REMOVAL_PERCENT": "50"})
+    cfg = Config.from_env()
+    assert (cfg.max_removals, cfg.max_removal_percent) == (25, 50)
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"})
+    cfg = Config.from_env()
+    assert (cfg.max_removals, cfg.max_removal_percent) == (10, 30)
+    set_env(monkeypatch, {**BASE_ENV, "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t",
+                          "MAX_REMOVAL_PERCENT": "150"})
+    with pytest.raises(ConfigError, match="MAX_REMOVAL_PERCENT"):
+        Config.from_env()
