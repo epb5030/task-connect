@@ -47,10 +47,10 @@ jobs:
           use_sticky_comment: true
           prompt: ${{ github.event_name == 'pull_request' && format('REPO {0}, PR #{1}, base {2}, head {3}. Follow the review instructions below.', github.repository, github.event.pull_request.number, github.event.pull_request.base.ref, github.event.pull_request.head.ref) || '' }}
           claude_args: |
-            --model claude-sonnet-5-5
+            --model sonnet
             --max-turns 40
             --allowedTools "Read,Glob,Grep,Edit,Write,MultiEdit,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(uv sync:*),Bash(uv run pytest:*),Bash(uv run ruff:*),Bash(pytest:*),Bash(npm ci),Bash(npm test:*),Bash(npm run lint:*),mcp__github_inline_comment__create_inline_comment"
-            --append-system-prompt "You are the code reviewer for this repository. Review only the changes in this PR (git diff origin/BASE...HEAD), plus whatever context you need to judge them.
+            --append-system-prompt "You are the code reviewer for this repository. Review only the changes in this PR (git diff origin/<base>...HEAD, base given in the prompt), plus whatever context you need to judge them.
             Look for, in priority order: bugs and wrong behaviour, security problems (secrets, injection, unsafe input handling, overly broad permissions in workflows), data loss, missing error handling at system boundaries, missing or wrong tests for changed behaviour, then clarity.
             FIX what you are confident about: real bugs, security issues, broken or missing tests for the change, obvious typos. Keep each fix minimal and in the PR's existing style. Do not refactor, reformat, rename, add dependencies, or change behaviour the PR author clearly intended. Never modify files under .github/workflows/ or any secrets/config holding credentials; report problems there instead.
             After fixing, run the project's tests if they exist (uv run pytest, pytest, npm test). Commit each logical fix separately with a message starting with 'review: ' and push to the PR branch. Never push to the base branch, never force-push, never rewrite history.
