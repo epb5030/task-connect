@@ -1,0 +1,14 @@
+# Keep settings and local clutter out of the build context.
+.env
+.env.*
+!.env.example
+!.env.op.example
+.git
+.github
+.venv
+.pytest_cache
+**/__pycache__
+*.egg-info
+build
+dist
+tests
