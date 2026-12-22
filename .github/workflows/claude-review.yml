@@ -38,7 +38,7 @@ jobs:
       issues: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The PR branch itself (not the merge commit), so fixes can be pushed to it.
           ref: ${{ github.event.pull_request.head.ref || '' }}
