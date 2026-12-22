@@ -8,7 +8,7 @@
 # No settings or secrets are baked in: they come from environment variables at run time.
 # Base images are pinned by digest; Dependabot keeps the digests current.
 
-FROM docker.io/astral/uv:0.11@sha256:77280f2f771df71f90786c314fe1bbc1e023feac652969bbf139c280babf2eb7 AS uv
+FROM docker.io/astral/uv:0.14@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 FROM docker.io/1password/op:2@sha256:c10e5bcacebcfe076103a1346db6844b40951ddefb6c9c74b0f54ef7c0892a53 AS op-cli
 
 # ---------------------------------------------------------------- build
