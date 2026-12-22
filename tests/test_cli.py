@@ -184,3 +184,12 @@ def test_health_needs_no_settings(tmp_path, monkeypatch):
     health = tmp_path / "h.json"
     cli.write_health(str(health), 300)
     assert cli.main(["--env-file", "/nonexistent", "health", "--health-file", str(health)]) == 0
+
+
+def test_watch_clears_a_health_file_left_by_an_earlier_run(monkeypatch, tmp_path):
+    config = watch_setup(monkeypatch, fail=True)
+    health = tmp_path / "health.json"
+    cli.write_health(str(health), 60)  # an earlier run's success
+    cli.cmd_watch(config, interval=60, dry_run=False, health_file=str(health))
+    assert not health.exists()  # this run failed, so nothing vouches for it
+    assert cli.main(["health", "--health-file", str(health)]) == 1

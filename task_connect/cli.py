@@ -131,6 +131,15 @@ def cmd_watch(config: Config, interval: int, dry_run: bool, health_file: str | N
         stopping = True
         log.info("%s received: stopping after the current sync", signal.Signals(signum).name)
 
+    if health_file:
+        # Start unhealthy: a file left by an earlier run (e.g. before a container restart)
+        # must not vouch for this one.
+        try:
+            os.remove(health_file)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log.warning("Could not remove the old health file %s: %s", health_file, e)
     previous = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
     log.info("Syncing every %ds (Ctrl+C or SIGTERM to stop)", interval)
     try:
