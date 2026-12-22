@@ -73,3 +73,16 @@ class HabiticaClient:
 
     def delete_task(self, task_id: str) -> None:
         self._request("DELETE", f"/tasks/{task_id}")
+
+    # -- tags --------------------------------------------------------------
+    def tags(self) -> list[dict]:
+        return self._request("GET", "/tags") or []
+
+    def create_tag(self, name: str) -> dict:
+        return self._request("POST", "/tags", json={"name": name})
+
+    def add_tag(self, task_id: str, tag_id: str) -> None:
+        self._request("POST", f"/tasks/{task_id}/tags/{tag_id}")
+
+    def remove_tag(self, task_id: str, tag_id: str) -> None:
+        self._request("DELETE", f"/tasks/{task_id}/tags/{tag_id}")

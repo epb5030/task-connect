@@ -33,6 +33,9 @@ def build(config: Config) -> tuple[OpenProjectClient, list[Target]]:
                 alias_prefix=config.alias_prefix,
                 priority_map=config.priority_map,
                 score_on_close=config.score_on_openproject_close,
+                project_tags=config.habitica_project_tags,
+                tag_prefix=config.habitica_tag_prefix,
+                log_names=config.log_task_titles,
             )
         )
     if config.google_enabled:

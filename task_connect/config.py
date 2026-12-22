@@ -60,6 +60,8 @@ class Config:
     score_on_openproject_close: bool = True
     comment_on_close: bool = True
     log_task_titles: bool = True
+    habitica_project_tags: bool = True
+    habitica_tag_prefix: str = "OP:"
     # Safety brake (see sync.py)
     max_removals: int = 10
     max_removal_percent: float = 30
@@ -121,6 +123,8 @@ class Config:
         if not alias_prefix or not all(c.isalnum() or c in "-_" for c in alias_prefix):
             raise ConfigError("ALIAS_PREFIX may only contain letters, digits, '-' and '_'")
 
+        tag_prefix = _env("HABITICA_TAG_PREFIX", "OP:")
+
         return cls(
             openproject_url=_env("OPENPROJECT_URL").rstrip("/"),
             openproject_api_key=_env("OPENPROJECT_API_KEY"),
@@ -139,6 +143,8 @@ class Config:
             score_on_openproject_close=_bool(_env("SCORE_ON_OPENPROJECT_CLOSE", "true")),
             comment_on_close=_bool(_env("COMMENT_ON_CLOSE", "true")),
             log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
+            habitica_project_tags=_bool(_env("HABITICA_PROJECT_TAGS", "true")),
+            habitica_tag_prefix=tag_prefix,
             max_removals=max_removals,
             max_removal_percent=max_removal_percent,
         )

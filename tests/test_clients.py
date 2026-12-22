@@ -250,6 +250,7 @@ ALL_KEYS = [
     "OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
+    "HABITICA_PROJECT_TAGS", "HABITICA_TAG_PREFIX",
 ]
 
 
@@ -305,3 +306,31 @@ def test_config_safety_brake_limits(monkeypatch):
                           "MAX_REMOVAL_PERCENT": "150"})
     with pytest.raises(ConfigError, match="MAX_REMOVAL_PERCENT"):
         Config.from_env()
+
+
+def test_habitica_tag_endpoints():
+    ok = lambda data=None: FakeResponse(body={"success": True, "data": data})
+    session = FakeSession([ok([{"id": "t1", "name": "OP: Web"}]), ok({"id": "t2", "name": "OP: X"}), ok(), ok()])
+    hab = HabiticaClient("u", "t", session=session)
+    assert hab.tags() == [{"id": "t1", "name": "OP: Web"}]
+    assert hab.create_tag("OP: X") == {"id": "t2", "name": "OP: X"}
+    hab.add_tag("task-1", "t2")
+    hab.remove_tag("task-1", "t1")
+    calls = [(m, u.removeprefix("https://habitica.com/api/v3"), k.get("json")) for m, u, k in session.calls]
+    assert calls == [
+        ("GET", "/tags", None),
+        ("POST", "/tags", {"name": "OP: X"}),
+        ("POST", "/tasks/task-1/tags/t2", None),
+        ("DELETE", "/tasks/task-1/tags/t1", None),
+    ]
+
+
+def test_project_tag_settings(monkeypatch):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"}
+    set_env(monkeypatch, base)
+    cfg = Config.from_env()
+    assert cfg.habitica_project_tags is True and cfg.habitica_tag_prefix == "OP:"
+    set_env(monkeypatch, {**base, "HABITICA_PROJECT_TAGS": "false", "HABITICA_TAG_PREFIX": "Work:"})
+    cfg = Config.from_env()
+    assert cfg.habitica_project_tags is False and cfg.habitica_tag_prefix == "Work:"

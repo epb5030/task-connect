@@ -67,10 +67,30 @@ class FakeOpenProject:
 
 
 class FakeHabitica:
-    def __init__(self, todos=(), completed=()):
+    def __init__(self, todos=(), completed=(), tags=()):
         self.tasks = {t["id"]: dict(t) for t in [*todos, *completed]}
         self.created, self.updated, self.scored, self.deleted = [], [], [], []
+        self.tag_list = [dict(t) for t in tags]
+        self.tag_calls = []  # every tag API call, for "no calls when nothing changed"
         self._n = 0
+
+    def tags(self):
+        self.tag_calls.append(("list",))
+        return [dict(t) for t in self.tag_list]
+
+    def create_tag(self, name):
+        self.tag_calls.append(("create", name))
+        tag = {"id": f"tag-{len(self.tag_list) + 1}", "name": name}
+        self.tag_list.append(tag)
+        return tag
+
+    def add_tag(self, task_id, tag_id):
+        self.tag_calls.append(("add", task_id, tag_id))
+        self.tasks[task_id].setdefault("tags", []).append(tag_id)
+
+    def remove_tag(self, task_id, tag_id):
+        self.tag_calls.append(("remove", task_id, tag_id))
+        self.tasks[task_id]["tags"].remove(tag_id)
 
     def todos(self):
         return [t for t in self.tasks.values() if not t.get("completed")]
@@ -551,3 +571,117 @@ def test_sign_in_failing_mid_run_is_reported_once_and_skips_the_rest(cfg):
     assert len(calls) == 1  # no further Google calls after the first rejection
     assert len(result.errors) == 1 and "Google Tasks was skipped" in result.errors[0]
     assert result.created[HAB] == [5, 6, 7]
+
+
+# ------------------------------------------------------------ project tags
+def tagged_run(cfg, op, hab, dry_run=False, **kw):
+    target = HabiticaTarget(hab, cfg.alias_prefix, cfg.priority_map, cfg.score_on_openproject_close, **kw)
+    return Syncer(cfg, op, [target], dry_run=dry_run).run()
+
+
+def test_new_todo_gets_project_tag_in_the_create_request(cfg):
+    hab = FakeHabitica(tags=[{"id": "t1", "name": "OP: Website"}])
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website")]), hab)
+    assert hab.created[0]["tags"] == ["t1"]
+    assert ("add", "new-1", "t1") not in hab.tag_calls  # no separate tag call
+
+
+def test_missing_project_tag_is_created_once(cfg):
+    hab = FakeHabitica()
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website"), wp(6, project="Website")]), hab)
+    assert [c for c in hab.tag_calls if c[0] == "create"] == [("create", "OP: Website")]
+    assert hab.created[0]["tags"] == hab.created[1]["tags"] == ["tag-1"]
+    assert [c for c in hab.tag_calls if c[0] == "list"] == [("list",)]  # one list per run
+
+
+def test_rerun_without_changes_makes_no_tag_writes(cfg):
+    op = FakeOpenProject([wp(5, project="Website")])
+    hab = FakeHabitica()
+    tagged_run(cfg, op, hab)
+    hab.tag_calls.clear()
+    result = tagged_run(cfg, op, hab)
+    assert not result.updated[HAB]
+    assert hab.tag_calls == [("list",)]  # read the tag list once; nothing written
+
+
+def test_moving_project_swaps_tag_and_keeps_your_own_tags(cfg):
+    hab = FakeHabitica(
+        todos=[{"id": "a", "alias": "op-5", "tags": ["mine", "old"]}],
+        tags=[{"id": "mine", "name": "Errands"}, {"id": "old", "name": "OP: Website"}],
+    )
+    result = tagged_run(cfg, FakeOpenProject([wp(5, project="Intranet")]), hab)
+    assert result.updated[HAB] == [5]
+    assert hab.tasks["a"]["tags"] == ["mine", "tag-3"]  # your tag kept, project tag swapped
+    assert ("remove", "a", "old") in hab.tag_calls
+    assert ("create", "OP: Intranet") in hab.tag_calls
+
+
+def test_renamed_project_moves_to_the_new_tag_name(cfg):
+    hab = FakeHabitica(
+        todos=[{"id": "a", "alias": "op-5", "tags": ["old"]}],
+        tags=[{"id": "old", "name": "OP: Web"}, {"id": "new", "name": "OP: Website"}],
+    )
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website")]), hab)
+    assert hab.tasks["a"]["tags"] == ["new"]
+    assert not [c for c in hab.tag_calls if c[0] == "create"]
+    assert {t["id"] for t in hab.tag_list} == {"old", "new"}  # the old tag itself is kept
+
+
+def test_other_prefix_tags_are_not_managed(cfg):
+    hab = FakeHabitica(
+        todos=[{"id": "a", "alias": "op-5", "tags": ["x", "t"]}],
+        tags=[{"id": "x", "name": "OPS: on call"}, {"id": "t", "name": "OP: Website"}],
+    )
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website")]), hab)
+    assert hab.tasks["a"]["tags"] == ["x", "t"]
+    assert [c[0] for c in hab.tag_calls] == ["list"]
+
+
+def test_custom_prefix(cfg):
+    hab = FakeHabitica()
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website")]), hab, tag_prefix="Work:")
+    assert ("create", "Work: Website") in hab.tag_calls
+
+
+def test_project_tags_off_makes_no_tag_calls(cfg):
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "tags": ["t"]}],
+                       tags=[{"id": "t", "name": "OP: Old"}])
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Website"), wp(6, project="Website")]), hab,
+               project_tags=False)
+    assert hab.tag_calls == []
+    assert "tags" not in hab.created[0]
+    assert hab.tasks["a"]["tags"] == ["t"]  # left alone when the feature is off
+
+
+def test_dry_run_makes_no_tag_writes(cfg):
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "tags": []}])
+    result = tagged_run(cfg, FakeOpenProject([wp(5, project="Website"), wp(6, project="Website")]), hab,
+                        dry_run=True)
+    assert result.updated[HAB] == [5] and result.created[HAB] == [6]
+    assert [c[0] for c in hab.tag_calls] == ["list"]
+
+
+def test_tag_list_failure_does_not_stop_the_sync(cfg, caplog):
+    hab = FakeHabitica()
+    def broken():
+        raise ApiError("Habitica", 500, "tags are down")
+    hab.tags = broken
+    result = tagged_run(cfg, FakeOpenProject([wp(5, project="Website")]), hab)
+    assert result.created[HAB] == [5] and not result.errors
+    assert "tags" not in hab.created[0]
+    assert "could not load tags" in caplog.text
+
+
+def test_tag_names_stay_out_of_logs_when_titles_are_hidden(cfg, caplog):
+    caplog.set_level("INFO")
+    hab = FakeHabitica()
+    tagged_run(cfg, FakeOpenProject([wp(5, project="Secret project")]), hab, log_names=False)
+    assert "Secret project" not in caplog.text
+    assert ("create", "OP: Secret project") in hab.tag_calls
+
+
+def test_work_package_without_project_has_its_managed_tags_removed(cfg):
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "tags": ["t", "mine"]}],
+                       tags=[{"id": "t", "name": "OP: Website"}, {"id": "mine", "name": "Home"}])
+    tagged_run(cfg, FakeOpenProject([wp(5, project=None)]), hab)
+    assert hab.tasks["a"]["tags"] == ["mine"]

@@ -76,7 +76,7 @@ jobs:
                       GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN GOOGLE_TASKLIST \
                       TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
                       OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES \
-                      MAX_REMOVALS MAX_REMOVAL_PERCENT; do
+                      MAX_REMOVALS MAX_REMOVAL_PERCENT HABITICA_PROJECT_TAGS HABITICA_TAG_PREFIX; do
             value=$(jq -r --arg n "$name" \
               '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
             case "$value" in ""|LEAVE_*) continue ;; esac

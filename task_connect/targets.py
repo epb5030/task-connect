@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
-from .http import ApiError
+from .http import ApiError, SignInError
 from .openproject import WorkPackage
 
 log = logging.getLogger(__name__)
@@ -100,12 +100,74 @@ class HabiticaTarget(Target):
         alias_prefix: str = "op",
         priority_map: dict | None = None,
         score_on_close: bool = True,
+        project_tags: bool = True,
+        tag_prefix: str = "OP:",
+        log_names: bool = True,
     ):
         self.client = client
         self.alias_prefix = alias_prefix
         self.priority_map = priority_map or {}
         self.score_on_close = score_on_close
+        self.project_tags = project_tags
+        self.tag_prefix = tag_prefix
+        self.log_names = log_names
         self._alias_re = re.compile(rf"^{re.escape(alias_prefix)}-(\d+)$")
+        self._tags: dict[str, str] | None = None  # tag name -> id, loaded once per run
+        self._tag_names: dict[str, str] = {}  # tag id -> name
+
+    # -- project tags ------------------------------------------------------
+    # Each To-Do carries one tag "<prefix> <project>", e.g. "OP: Website relaunch".
+    # Tags starting with the prefix are managed here; any other tag is never touched.
+
+    def tag_name(self, wp: WorkPackage) -> str | None:
+        if not (self.project_tags and wp.project):
+            return None
+        return f"{self.tag_prefix} {wp.project.strip()}"
+
+    def _is_managed(self, name: str) -> bool:
+        return name.startswith(f"{self.tag_prefix} ")
+
+    def _load_tags(self) -> dict[str, str]:
+        """Your Habitica tags by name. One request per run, and only once a tag is needed."""
+        if self._tags is None:
+            try:
+                tags = self.client.tags()
+            except SignInError:
+                raise
+            except ApiError as e:
+                # Don't let tags hold up the sync: skip them this run, try again next run.
+                log.warning("Habitica: could not load tags, skipping project tags this run: %s", e)
+                self.project_tags = False
+                tags = []
+            self._tags = {t["name"]: t["id"] for t in tags if t.get("name") and t.get("id")}
+            self._tag_names = {v: k for k, v in self._tags.items()}
+        return self._tags
+
+    def _tag_id(self, name: str) -> str:
+        """The id of the tag with this name, creating the tag if you don't have it yet."""
+        tags = self._load_tags()
+        if name not in tags:
+            log.info("Habitica: creating tag %s", repr(name) if self.log_names else "for a project")
+            tag = self.client.create_tag(name)
+            tags[name] = tag["id"]
+            self._tag_names[tag["id"]] = name
+        return tags[name]
+
+    def _tag_change(self, task: dict, wp: WorkPackage) -> dict | None:
+        """Which managed tags to add and remove so the To-Do carries only its project's tag."""
+        if not self.project_tags:
+            return None
+        wanted = self.tag_name(wp)
+        tags = self._load_tags()
+        if not self.project_tags:  # loading failed
+            return None
+        current = [tid for tid in task.get("tags") or [] if self._is_managed(self._tag_names.get(tid, ""))]
+        wanted_id = tags.get(wanted) if wanted else None
+        remove = [tid for tid in current if tid != wanted_id]
+        add = wanted if wanted and (wanted_id is None or wanted_id not in current) else None
+        if not (add or remove):
+            return None
+        return {"add": add, "remove": remove}
 
     def alias_for(self, wp_id: int) -> str:
         return f"{self.alias_prefix}-{wp_id}"
@@ -140,6 +202,16 @@ class HabiticaTarget(Target):
         fields = {**self.fields(wp), "alias": self.alias_for(wp.id)}
         if not fields["date"]:
             del fields["date"]
+        name = self.tag_name(wp)
+        if name:
+            try:
+                tag_id = self._tag_id(name)
+                if self.project_tags:
+                    fields["tags"] = [tag_id]  # set in the create request: no extra call
+            except SignInError:
+                raise
+            except ApiError as e:
+                log.warning("Habitica: could not create the project tag (added next run): %s", e)
         try:
             self.client.create_todo(**fields)
             return None
@@ -170,10 +242,21 @@ class HabiticaTarget(Target):
                 current, value = (current or "").strip(), (value or "").strip()
             if current != value:
                 changes[key] = wanted[key]
+        tags = self._tag_change(task, wp)
+        if tags:
+            changes["tags"] = tags
         return changes
 
     def update(self, task, changes):
-        self.client.update_task(task["id"], **changes)
+        changes = dict(changes)
+        tags = changes.pop("tags", None)
+        if changes:
+            self.client.update_task(task["id"], **changes)
+        if tags:
+            if tags["add"]:
+                self.client.add_tag(task["id"], self._tag_id(tags["add"]))
+            for tag_id in tags["remove"]:
+                self.client.remove_tag(task["id"], tag_id)
 
     def complete(self, task):
         if self.score_on_close:

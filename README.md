@@ -143,6 +143,8 @@ The workflow reads its settings from one 1Password item through a
    | `GOOGLE_TASKLIST` | `variables` | Google task list name; default `OpenProject` |
    | `MAX_REMOVALS` | `variables` | Safety brake limit; default `10` |
    | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
+   | `HABITICA_PROJECT_TAGS` | `variables` | `false` turns off project tags; default `true` |
+   | `HABITICA_TAG_PREFIX` | `variables` | Project tag prefix; default `OP:` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -268,6 +270,8 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
 | `MAX_REMOVAL_PERCENT` | `30` | Safety brake: most share of linked work packages one run may remove (from 3 removals on) |
 | `ALIAS_PREFIX` | `op` | Change if you link more than one OpenProject instance |
+| `HABITICA_PROJECT_TAGS` | `true` | Tag each Habitica To-Do with its OpenProject project (see *Project tags*) |
+| `HABITICA_TAG_PREFIX` | `OP:` | Start of the project tags' names: `OP: Website relaunch` |
 
 Example filter, only work packages assigned to you with a due date:
 
@@ -287,6 +291,27 @@ signed in: each project is listed with its `id` and `name`.
 A filter replaces the default one completely, so keep the `assignee` and `status` parts unless
 you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
 repository variable named `OPENPROJECT_FILTERS`.
+
+### Project tags
+
+Each Habitica To-Do gets a tag named after its OpenProject project, such as
+`OP: Website relaunch`. Habitica's tag filter can then show one project's tasks at a time.
+
+- A missing tag is created, and a new To-Do gets its tag in the same request that creates it.
+- When a work package moves to another project, or a project is renamed, the next sync puts
+  the To-Do under the new tag and takes off the old one. The old tag stays in your tag list;
+  delete it in Habitica if you no longer want it.
+- Only tags whose names start with the prefix and a space (`OP: `) are managed. Your own
+  tags on a To-Do are never touched.
+- A sync reads your tag list once, and makes no other tag requests unless a tag has to change.
+- Tag names hold project names: like titles, they appear in the log only when
+  `LOG_TASK_TITLES` is `true`.
+- Turn it off with `HABITICA_PROJECT_TAGS=false`. Tags already set stay on the To-Dos.
+
+The first sync after turning this on tags every linked To-Do, one request each. With many
+To-Dos, Habitica's rate limit can make that sync take a few minutes.
+
+Google Tasks has no tags, so this applies to Habitica only.
 
 ## When a sign-in stops working
 
