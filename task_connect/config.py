@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class ConfigError(Exception):
@@ -30,6 +31,10 @@ def load_dotenv(path: str | os.PathLike = ".env") -> None:
             value = value[1:-1]
         os.environ.setdefault(key, value)
 
+
+# Habitica's difficulties, easiest first.
+DIFFICULTIES = (0.1, 1.0, 1.5, 2.0)
+DIFFICULTY_NAMES = {"trivial": 0.1, "easy": 1.0, "medium": 1.5, "hard": 2.0}
 
 DEFAULT_PRIORITY_MAP = {
     "low": 0.1,
@@ -63,6 +68,9 @@ class Config:
     log_task_titles: bool = True
     two_way_due_dates: bool = False
     sync_children: bool = False  # child work packages as steps (see sync.py)
+    # OVERDUE_DIFFICULTY: ("set", difficulty) or ("up", steps); None = off
+    overdue_difficulty: tuple | None = None
+    timezone: str = "UTC"  # TZ: decides which day is "today" for overdue tasks
     # Safety brake (see sync.py)
     max_removals: int = 10
     max_removal_percent: float = 30
@@ -124,6 +132,16 @@ class Config:
         if not alias_prefix or not all(c.isalnum() or c in "-_" for c in alias_prefix):
             raise ConfigError("ALIAS_PREFIX may only contain letters, digits, '-' and '_'")
 
+        overdue = parse_overdue_difficulty(_env("OVERDUE_DIFFICULTY"))
+        timezone = _env("TZ", "UTC").strip() or "UTC"
+        if overdue is not None:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError) as e:
+                raise ConfigError(
+                    f"TZ={timezone!r} is not a known time zone; use a name such as Europe/Berlin"
+                ) from e
+
         return cls(
             openproject_url=_env("OPENPROJECT_URL").rstrip("/"),
             openproject_api_key=_env("OPENPROJECT_API_KEY"),
@@ -145,6 +163,8 @@ class Config:
             log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
             two_way_due_dates=_bool(_env("TWO_WAY_DUE_DATES", "false")),
             sync_children=_bool(_env("SYNC_CHILDREN", "false")),
+            overdue_difficulty=overdue,
+            timezone=timezone,
             max_removals=max_removals,
             max_removal_percent=max_removal_percent,
         )
@@ -157,6 +177,29 @@ def _env(name: str, default: str = "") -> str:
     if not value or value.startswith("LEAVE_"):
         return default
     return value
+
+
+def parse_overdue_difficulty(value: str | None) -> tuple | None:
+    """OVERDUE_DIFFICULTY: a difficulty (2, hard, ...) or steps up (+1 to +3); unset = off."""
+    value = (value or "").strip().lower()
+    if not value:
+        return None
+    if value.startswith("+"):
+        if value[1:] in ("1", "2", "3"):
+            return ("up", int(value[1:]))
+    elif value in DIFFICULTY_NAMES:
+        return ("set", DIFFICULTY_NAMES[value])
+    else:
+        try:
+            number = float(value)
+        except ValueError:
+            number = None
+        if number in DIFFICULTIES:
+            return ("set", number)
+    raise ConfigError(
+        f"OVERDUE_DIFFICULTY={value!r}: use a difficulty (0.1, 1, 1.5, 2, or trivial, easy, "
+        "medium, hard) or a number of steps up (+1, +2, +3)"
+    )
 
 
 def _bool(value: str) -> bool:

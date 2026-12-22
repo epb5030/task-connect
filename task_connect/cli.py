@@ -33,6 +33,8 @@ def build(config: Config) -> tuple[OpenProjectClient, list[Target]]:
                 alias_prefix=config.alias_prefix,
                 priority_map=config.priority_map,
                 score_on_close=config.score_on_openproject_close,
+                overdue_difficulty=config.overdue_difficulty,
+                tz=config.timezone,
             )
         )
     if config.google_enabled:

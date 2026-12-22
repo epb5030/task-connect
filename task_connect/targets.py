@@ -23,8 +23,11 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable
+from zoneinfo import ZoneInfo
 
+from .config import DIFFICULTIES
 from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
 from .http import ApiError
@@ -173,11 +176,16 @@ class HabiticaTarget(Target):
         alias_prefix: str = "op",
         priority_map: dict | None = None,
         score_on_close: bool = True,
+        overdue_difficulty: tuple | None = None,
+        tz: str = "UTC",
+        today: Callable[[], date] | None = None,
     ):
         self.client = client
         self.alias_prefix = alias_prefix
         self.priority_map = priority_map or {}
         self.score_on_close = score_on_close
+        self.overdue_difficulty = overdue_difficulty  # see config.parse_overdue_difficulty
+        self._today = today or (lambda: datetime.now(ZoneInfo(tz)).date())
         self._alias_re = re.compile(rf"^{re.escape(alias_prefix)}-(\d+)$")
 
     def alias_for(self, wp_id: int) -> str:
@@ -212,8 +220,21 @@ class HabiticaTarget(Target):
             "text": f.title,
             "notes": f.notes,
             "date": f.due,
-            "priority": self.priority_map.get((f.priority or "").lower(), 1),
+            "priority": self.difficulty(wp),
         }
+
+    def difficulty(self, wp: WorkPackage) -> float:
+        """The difficulty from PRIORITY_MAP, raised while the work package is overdue."""
+        base = float(self.priority_map.get((wp.priority or "").lower(), 1))
+        if self.overdue_difficulty is None or not wp.due_date:
+            return base
+        try:
+            due = date.fromisoformat(wp.due_date[:10])
+        except ValueError:
+            return base
+        if due >= self._today():  # due today is not overdue yet
+            return base
+        return overdue_difficulty(base, self.overdue_difficulty)
 
     def create(self, wp):
         fields = {**self.fields(wp), "alias": self.alias_for(wp.id)}
@@ -310,6 +331,16 @@ class HabiticaTarget(Target):
         if not show_names:
             return "Habitica: signed in"
         return f"Habitica: signed in as {(user.get('profile') or {}).get('name') or '?'}"
+
+
+def overdue_difficulty(base: float, setting: tuple) -> float:
+    """Raise a difficulty for an overdue To-Do; never lower it."""
+    kind, value = setting
+    if kind == "set":
+        return max(base, value)
+    # Steps up from the difficulty at or below base (PRIORITY_MAP may hold other values).
+    index = max((i for i, d in enumerate(DIFFICULTIES) if d <= base), default=0)
+    return max(base, DIFFICULTIES[min(index + value, len(DIFFICULTIES) - 1)])
 
 
 def habitica_day(value: str | None) -> str | None:
