@@ -77,7 +77,7 @@ jobs:
                       TS_OAUTH_CLIENT_ID TS_OAUTH_SECRET \
                       OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES \
                       OPENPROJECT_IN_PROGRESS_STATUS \
-                      MAX_REMOVALS MAX_REMOVAL_PERCENT TWO_WAY_DUE_DATES; do
+                      MAX_REMOVALS MAX_REMOVAL_PERCENT TWO_WAY_DUE_DATES SYNC_CHILDREN; do
             value=$(jq -r --arg n "$name" \
               '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
             case "$value" in ""|LEAVE_*) continue ;; esac

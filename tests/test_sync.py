@@ -29,6 +29,7 @@ def wp(id, subject="Task", status=OPEN, **kw):
         status_name="New" if status == OPEN else "Closed",
         lock_version=kw.get("lock_version", 3),
         url=f"https://op.example/work_packages/{id}",
+        parent_id=kw.get("parent_id"),
     )
 
 
@@ -47,6 +48,18 @@ class FakeOpenProject:
     def get_work_package(self, wp_id):
         self.lookups.append(wp_id)
         return self.all_wps.get(wp_id)
+
+    fail_children = False
+
+    def children_of(self, parent_ids):
+        if self.fail_children:
+            raise ApiError("OpenProject", 500, "boom")
+        self.children_reads = getattr(self, "children_reads", 0) + 1
+        everything = {**self.all_wps, **{w.id: w for w in self.open_wps}}
+        found = [w for w in everything.values() if w.parent_id in parent_ids]
+        for w in everything.values():
+            w.children = []  # each run reads them afresh, like the API
+        return found
 
     def statuses(self):
         return {
@@ -124,6 +137,28 @@ class FakeHabitica:
         del self.tasks[task_id]
         self.deleted.append(task_id)
 
+    # checklist
+    def _item(self, task_id, item_id):
+        return next(i for i in self.tasks[task_id]["checklist"] if i["id"] == item_id)
+
+    def add_checklist_item(self, task_id, text):
+        items = self.tasks[task_id].setdefault("checklist", [])
+        items.append({"id": f"c{len(items) + 1}-{task_id}", "text": text, "completed": False})
+        self.checklist_calls = [*getattr(self, "checklist_calls", []), ("add", task_id, text)]
+
+    def update_checklist_item(self, task_id, item_id, text):
+        self._item(task_id, item_id)["text"] = text
+        self.checklist_calls = [*getattr(self, "checklist_calls", []), ("text", task_id, text)]
+
+    def score_checklist_item(self, task_id, item_id):
+        item = self._item(task_id, item_id)
+        item["completed"] = not item["completed"]
+        self.checklist_calls = [*getattr(self, "checklist_calls", []), ("score", task_id, item_id)]
+
+    def delete_checklist_item(self, task_id, item_id):
+        self.tasks[task_id]["checklist"].remove(self._item(task_id, item_id))
+        self.checklist_calls = [*getattr(self, "checklist_calls", []), ("delete", task_id, item_id)]
+
 
 class FakeGoogle:
     def __init__(self, tasks=(), has_list=True):
@@ -143,9 +178,9 @@ class FakeGoogle:
     def tasks(self, list_id):
         return list(self.tasks_by_id.values())
 
-    def insert_task(self, list_id, **fields):
+    def insert_task(self, list_id, parent=None, **fields):
         self._n += 1
-        task = {"id": f"g{self._n}", "status": "needsAction", **fields}
+        task = {"id": f"g{self._n}", "status": "needsAction", **fields, **({"parent": parent} if parent else {})}
         self.tasks_by_id[task["id"]] = task
         self.inserted.append(fields)
         return task
@@ -882,3 +917,198 @@ def test_started_and_due_date_moved_in_the_same_run(cfg):
     assert op.due_changes == [(5, "2027-04-01", 4)]
     assert w.status_href == DOING and w.due_date == "2027-04-01"
     assert not result.errors
+
+
+
+# ------------------------------------------------------ children as steps
+def kids(cfg):
+    return replace(cfg, sync_children=True)
+
+
+def checklist(hab):
+    todo = next(t for t in hab.tasks.values() if t.get("alias") == "op-5")
+    return [(i["text"], i["completed"]) for i in todo.get("checklist", [])]
+
+
+def subtasks(goo, parent="g1"):
+    return sorted((t["title"], t["status"], t["notes"].split("\n")[0])
+                  for t in goo.tasks_by_id.values() if t.get("parent") == parent)
+
+
+def family(*child_states):
+    """Parent #5 and children #51, #52, ... (open unless CLOSED is given)."""
+    parent = wp(5, "Release")
+    children = [wp(51 + i, f"Step {i + 1}", status=st, parent_id=5) for i, st in enumerate(child_states)]
+    return parent, children
+
+
+def test_children_are_off_unless_configured(cfg):
+    parent, children = family(OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica()
+    run(cfg, op, hab)
+    assert "checklist" not in hab.created[0] and not hasattr(op, "children_reads")
+
+
+def test_new_task_gets_its_open_children_as_steps(cfg):
+    parent, children = family(OPEN, CLOSED, OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab, goo = FakeHabitica(), FakeGoogle()
+    run(kids(cfg), op, hab, goo)
+    assert hab.created[0]["checklist"] == [{"text": "Step 1 [#51]"}, {"text": "Step 3 [#53]"}]
+    parent_task = next(t for t in goo.tasks_by_id.values() if not t.get("parent"))
+    added = [t["title"] for t in goo.inserted if t is not goo.inserted[0]]
+    assert added == ["Step 3", "Step 1"]  # last first: Google shows the newest subtask on top
+    assert subtasks(goo, parent_task["id"]) == [
+        ("Step 1", "needsAction", "OpenProject #51"), ("Step 3", "needsAction", "OpenProject #53")]
+
+
+def habitica_with_steps(*items):
+    todo = hab_todo(**{"checklist": [{"id": f"c{i}", "text": text, "completed": done}
+                                     for i, (text, done) in enumerate(items)]})
+    return FakeHabitica(todos=[todo])
+
+
+def hab_todo_plain(**kw):
+    return {"id": "a", "alias": "op-5", "text": "Release", "priority": 1,
+            "notes": "OpenProject #5 · Demo\nhttps://op.example/work_packages/5", **kw}
+
+
+def test_ticking_a_step_closes_the_child_and_unlinks_the_step(cfg):
+    parent, children = family(OPEN, OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[
+        {"id": "c1", "text": "Step 1 [#51]", "completed": True},
+        {"id": "c2", "text": "Step 2 [#52]", "completed": False}])])
+    result = run(kids(cfg), op, hab)
+    assert op.status_changes == [(51, CLOSED, 3)]
+    assert op.comments == [(51, "Completed in Habitica (synced by task-connect).")]
+    assert checklist(hab) == [("Step 1", True), ("Step 2 [#52]", False)]
+    assert result.closed_in_openproject == [51] and not result.errors
+    run(kids(cfg), op, hab)  # nothing more to do
+    assert len(op.status_changes) == 1 and checklist(hab) == [("Step 1", True), ("Step 2 [#52]", False)]
+
+
+def test_closing_the_child_in_openproject_ticks_the_step(cfg):
+    parent, children = family(CLOSED)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[{"id": "c1", "text": "Step 1 [#51]", "completed": False}])])
+    goo = FakeGoogle(tasks=[gtask("g1", 5, title="Release"),
+                            {"id": "s1", "parent": "g1", "title": "Step 1", "status": "needsAction",
+                             "notes": "OpenProject #51\nhttps://op.example/work_packages/51"}])
+    run(kids(cfg), op, hab, goo)
+    assert checklist(hab) == [("Step 1", True)]
+    assert subtasks(goo) == [("Step 1", "completed", "[done] OpenProject #51")]
+    assert op.status_changes == []
+
+
+def test_a_step_ticked_in_one_app_is_ticked_in_the_other_in_the_same_run(cfg):
+    parent, children = family(OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[{"id": "c1", "text": "Step 1 [#51]", "completed": False}])])
+    goo = FakeGoogle(tasks=[gtask("g1", 5, title="Release"),
+                            {"id": "s1", "parent": "g1", "title": "Step 1", "status": "completed",
+                             "notes": "OpenProject #51\nhttps://op.example/work_packages/51"}])
+    run(kids(cfg), op, hab, goo)
+    assert op.status_changes == [(51, CLOSED, 3)]
+    assert op.comments == [(51, "Completed in Google Tasks (synced by task-connect).")]
+    assert checklist(hab) == [("Step 1", True)]
+    assert subtasks(goo) == [("Step 1", "completed", "[done] OpenProject #51")]
+
+
+def test_reopened_child_gets_a_fresh_step(cfg):
+    parent, children = family(OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[{"id": "c1", "text": "Step 1", "completed": True}])])
+    run(kids(cfg), op, hab)  # the old, unlinked step is left alone
+    assert checklist(hab) == [("Step 1", True), ("Step 1 [#51]", False)]
+    assert op.status_changes == []
+
+
+def test_added_renamed_and_removed_children_update_the_steps(cfg):
+    parent = wp(5, "Release")
+    children = [wp(51, "Step one, renamed", parent_id=5), wp(53, "New step", parent_id=5)]
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[
+        {"id": "c1", "text": "Step 1 [#51]", "completed": False},
+        {"id": "c2", "text": "Gone [#52]", "completed": False},   # no longer a child
+        {"id": "c3", "text": "My own note #4", "completed": False}])])  # not a step: kept
+    goo = FakeGoogle(tasks=[gtask("g1", 5, title="Release"),
+                            {"id": "s1", "parent": "g1", "title": "Step 1", "status": "needsAction",
+                             "notes": "OpenProject #51\nhttps://op.example/work_packages/51"},
+                            {"id": "s2", "parent": "g1", "title": "Gone", "status": "needsAction",
+                             "notes": "OpenProject #52\nhttps://op.example/work_packages/52"}])
+    result = run(kids(cfg), op, hab, goo)
+    assert checklist(hab) == [("Step one, renamed [#51]", False), ("My own note #4", False), ("New step [#53]", False)]
+    assert subtasks(goo) == [("New step", "needsAction", "OpenProject #53"),
+                             ("Step one, renamed", "needsAction", "OpenProject #51")]
+    assert result.updated[HAB] == [5] and result.updated[GOO] == [5]
+
+
+def test_a_child_on_your_own_list_is_only_a_step(cfg):
+    parent, (child,) = family(OPEN)
+    op = FakeOpenProject([parent, child])  # the child is assigned to you too
+    hab = FakeHabitica(todos=[hab_todo_plain(), hab_todo(id="b", alias="op-51")])  # its old task
+    result = run(kids(cfg), op, hab)
+    assert [t["alias"] for t in hab.tasks.values()] == ["op-5"]
+    assert checklist(hab) == [("Step 1 [#51]", False)]
+    assert result.removed[HAB] == [51] and not result.created[HAB]
+    assert op.lookups == []  # known to be a step: no lookup, and not counted by the safety brake
+
+
+def test_children_moving_to_steps_do_not_trip_the_safety_brake(cfg):
+    parent = wp(5, "Release")
+    children = [wp(51 + i, f"Step {i}", parent_id=5) for i in range(15)]
+    op = FakeOpenProject([parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(), *[hab_todo(id=f"k{c.id}", alias=f"op-{c.id}") for c in children]])
+    result = run(kids(cfg), op, hab)  # 15 > MAX_REMOVALS, but these are expected
+    assert len(result.removed[HAB]) == 15 and len(checklist(hab)) == 15
+
+
+def test_only_one_level_the_child_of_a_step_keeps_its_own_task(cfg):
+    a, b = wp(5, "Release"), wp(51, "Step", parent_id=5)
+    c = wp(60, "Sub-step", parent_id=51)
+    op = FakeOpenProject([a, b, c])
+    hab = FakeHabitica()
+    run(kids(cfg), op, hab)
+    assert sorted(t["alias"] for t in hab.tasks.values()) == ["op-5", "op-60"]
+    assert hab.get_task("op-5")["checklist"] == [{"text": "Step [#51]"}]
+
+
+def test_failing_to_read_children_leaves_steps_alone(cfg):
+    parent, children = family(OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    op.fail_children = True
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[{"id": "c1", "text": "Step 1 [#51]", "completed": False}])])
+    result = run(kids(cfg), op, hab)
+    assert checklist(hab) == [("Step 1 [#51]", False)]
+    assert len(result.errors) == 1 and "steps not synced" in result.errors[0]
+
+
+def test_refused_child_close_keeps_the_step_ticked_for_the_next_run(cfg):
+    parent, children = family(OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children], fail_status=True)
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[{"id": "c1", "text": "Step 1 [#51]", "completed": True}])])
+    result = run(kids(cfg), op, hab)
+    assert len(result.errors) == 1 and "#51" in result.errors[0]
+    assert checklist(hab) == [("Step 1 [#51]", True)]
+
+
+def test_dry_run_changes_no_steps(cfg):
+    parent, children = family(OPEN, CLOSED)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[
+        {"id": "c1", "text": "Step 1 [#51]", "completed": True},
+        {"id": "c2", "text": "Step 2 [#52]", "completed": False}])])
+    run(kids(cfg), op, hab, dry_run=True)
+    assert op.status_changes == [] and not getattr(hab, "checklist_calls", [])
+
+
+def test_a_ticked_step_also_counts_as_started(cfg):
+    parent, children = family(CLOSED, OPEN)
+    op = FakeOpenProject([parent], all_wps=[parent, *children])
+    hab = FakeHabitica(todos=[hab_todo_plain(checklist=[
+        {"id": "c1", "text": "Step 1", "completed": True},
+        {"id": "c2", "text": "Step 2 [#52]", "completed": False}])])
+    run(progress(kids(cfg)), op, hab)
+    assert op.status_changes == [(5, DOING, 3)]

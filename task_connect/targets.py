@@ -10,6 +10,11 @@ database is needed:
 When a pair is finished, the link is "archived" (alias renamed, or the notes
 marker changed) so that a reopened work package gets a fresh task instead of
 being closed again.
+
+With SYNC_CHILDREN, a work package's children are steps of its task, linked the
+same way: a Habitica checklist item ends in ``[#<id>]``; a Google subtask's notes
+start with ``OpenProject #<id>``. A finished step is unlinked (marker dropped or
+changed), so a reopened child gets a fresh step.
 """
 
 from __future__ import annotations
@@ -102,6 +107,34 @@ class Target:
         """Fields that differ from the work package (app field names)."""
         raise NotImplementedError
 
+    # -- steps (SYNC_CHILDREN): a child work package shown inside its parent's task
+    def steps(self, task: dict) -> dict[int, dict]:
+        """The task's linked steps by child work package id."""
+        return {}
+
+    def step_done(self, step: dict) -> bool:
+        raise NotImplementedError
+
+    def step_renamed(self, step: dict, child: WorkPackage) -> bool:
+        raise NotImplementedError
+
+    def add_step(self, task: dict, child: WorkPackage) -> None:
+        raise NotImplementedError
+
+    def rename_step(self, task: dict, step: dict, child: WorkPackage) -> None:
+        raise NotImplementedError
+
+    def tick_step(self, task: dict, step: dict) -> None:
+        """Mark the step done (its child closed in OpenProject), and unlink it."""
+        raise NotImplementedError
+
+    def unlink_step(self, task: dict, step: dict) -> None:
+        """Keep a finished step but stop linking it to its child."""
+        raise NotImplementedError
+
+    def remove_step(self, task: dict, step: dict) -> None:
+        raise NotImplementedError
+
     def update(self, task: dict, changes: dict) -> None:
         raise NotImplementedError
 
@@ -124,6 +157,13 @@ class Target:
 
 
 # ---------------------------------------------------------------- Habitica
+_STEP_RE = re.compile(r"^(.*?)\s*\[#(\d+)\]\s*$")
+
+
+def step_text(child: WorkPackage) -> str:
+    return f"{child.subject} [#{child.id}]"
+
+
 class HabiticaTarget(Target):
     name = "Habitica"
 
@@ -179,6 +219,8 @@ class HabiticaTarget(Target):
         fields = {**self.fields(wp), "alias": self.alias_for(wp.id)}
         if not fields["date"]:
             del fields["date"]
+        if wp.children:
+            fields["checklist"] = [{"text": step_text(c)} for c in wp.children]
         try:
             self.client.create_todo(**fields)
             return None
@@ -213,6 +255,37 @@ class HabiticaTarget(Target):
 
     def update(self, task, changes):
         self.client.update_task(task["id"], **changes)
+
+    def steps(self, task):
+        found = {}
+        for item in task.get("checklist") or []:
+            m = _STEP_RE.match(item.get("text") or "")
+            if m:
+                found[int(m.group(2))] = item
+        return found
+
+    def step_done(self, step):
+        return bool(step.get("completed"))
+
+    def step_renamed(self, step, child):
+        return (step.get("text") or "").strip() != step_text(child)
+
+    def add_step(self, task, child):
+        self.client.add_checklist_item(task["id"], step_text(child))
+
+    def rename_step(self, task, step, child):
+        self.client.update_checklist_item(task["id"], step["id"], step_text(child))
+
+    def tick_step(self, task, step):
+        self.client.score_checklist_item(task["id"], step["id"])  # toggles: it was not ticked
+        self.unlink_step(task, step)
+
+    def unlink_step(self, task, step):
+        m = _STEP_RE.match(step.get("text") or "")
+        self.client.update_checklist_item(task["id"], step["id"], m.group(1) if m else step.get("text", ""))
+
+    def remove_step(self, task, step):
+        self.client.delete_checklist_item(task["id"], step["id"])
 
     def complete(self, task):
         if self.score_on_close:
@@ -273,6 +346,7 @@ class GoogleTasksTarget(Target):
         self.list_title = list_title
         self._list_id: str | None = None
         self._has_done_subtask: set[str] = set()  # ids of tasks with a completed subtask
+        self._steps: dict[str, dict[int, dict]] = {}  # task id -> linked subtasks by child id
 
     def list_id(self, create: bool = True) -> str | None:
         if self._list_id is None:
@@ -297,8 +371,15 @@ class GoogleTasksTarget(Target):
         active: dict[int, dict] = {}
         completed: dict[int, dict] = {}
         for task in self.client.tasks(list_id):
-            if task.get("parent") and task.get("status") == "completed" and not task.get("deleted"):
-                self._has_done_subtask.add(task["parent"])
+            if task.get("parent"):
+                if task.get("deleted"):
+                    continue
+                if task.get("status") == "completed":
+                    self._has_done_subtask.add(task["parent"])
+                child_id = self.linked_id(task)
+                if child_id is not None:  # a step: never a task of its own
+                    self._steps.setdefault(task["parent"], {})[child_id] = task
+                continue
             wp_id = self.linked_id(task)
             if wp_id is None:
                 continue
@@ -327,7 +408,10 @@ class GoogleTasksTarget(Target):
         fields = self.fields(wp)
         if not fields["due"]:
             del fields["due"]
-        self.client.insert_task(self.list_id(), **fields)
+        created = self.client.insert_task(self.list_id(), **fields)
+        # Google puts a new subtask first, so add them last to first to keep OpenProject's order.
+        for child in reversed(wp.children):
+            self.add_step(created, child)
         return None
 
     def changes(self, task, wp):
@@ -345,6 +429,35 @@ class GoogleTasksTarget(Target):
 
     def update(self, task, changes):
         self.client.patch_task(self.list_id(), task["id"], **changes)
+
+    def steps(self, task):
+        return self._steps.get(task.get("id"), {})
+
+    def step_done(self, step):
+        return step.get("status") == "completed"
+
+    def step_renamed(self, step, child):
+        return (step.get("title") or "").strip() != child.subject.strip()
+
+    def add_step(self, task, child):
+        self.client.insert_task(
+            self.list_id(), parent=task["id"], title=child.subject,
+            notes=f"OpenProject #{child.id}\n{child.url}",
+        )
+
+    def rename_step(self, task, step, child):
+        self.client.patch_task(self.list_id(), step["id"], title=child.subject)
+
+    def tick_step(self, task, step):
+        self.client.patch_task(
+            self.list_id(), step["id"], status="completed", notes=self._archived_notes(step)
+        )
+
+    def unlink_step(self, task, step):
+        self.client.patch_task(self.list_id(), step["id"], notes=self._archived_notes(step))
+
+    def remove_step(self, task, step):
+        self.client.delete_task(self.list_id(), step["id"])
 
     def complete(self, task):
         self.client.patch_task(

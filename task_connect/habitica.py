@@ -71,5 +71,19 @@ class HabiticaClient:
     def score_up(self, task_id: str) -> dict:
         return self._request("POST", f"/tasks/{task_id}/score/up")
 
+    # Checklist items (steps). Each call returns the updated task.
+    def add_checklist_item(self, task_id: str, text: str) -> dict:
+        return self._request("POST", f"/tasks/{task_id}/checklist", json={"text": text})
+
+    def update_checklist_item(self, task_id: str, item_id: str, text: str) -> dict:
+        return self._request("PUT", f"/tasks/{task_id}/checklist/{item_id}", json={"text": text})
+
+    def score_checklist_item(self, task_id: str, item_id: str) -> dict:
+        """Toggle the item between ticked and not ticked."""
+        return self._request("POST", f"/tasks/{task_id}/checklist/{item_id}/score")
+
+    def delete_checklist_item(self, task_id: str, item_id: str) -> None:
+        self._request("DELETE", f"/tasks/{task_id}/checklist/{item_id}")
+
     def delete_task(self, task_id: str) -> None:
         self._request("DELETE", f"/tasks/{task_id}")

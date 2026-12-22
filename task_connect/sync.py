@@ -20,6 +20,10 @@ moves to that status once you start its task (see ``_mark_started``).
 With ``TWO_WAY_DUE_DATES``, a due date moved in a task app is first copied to the
 work package, and from there to the other apps (see ``_pull_due_date``).
 
+With ``SYNC_CHILDREN``, the children of a synced work package are steps of its task
+(Habitica checklist items, Google subtasks) instead of tasks of their own; ticking a
+step closes the child, and closing the child ticks the step (see ``_sync_steps``).
+
 How each target stores the link is described in ``targets.py``.
 
 Safety brake: before anything is written, the run works out which tasks it would
@@ -102,6 +106,10 @@ class Syncer:
         self._wp_cache: dict[int, WorkPackage | None] = {}
         self._signed_out: set[str] = set()  # targets whose sign-in failed this run
         self._in_progress: dict | None = None  # the in-progress status, when configured and found
+        # SYNC_CHILDREN: child id -> parent id for children shown as steps, not tasks
+        self._step_parent: dict[int, int] = {}
+        self._closed_children: dict[int, list[WorkPackage]] = {}  # parent id -> closed children
+        self._children_known = False  # False: leave steps alone this run
 
     def _label(self, wp: WorkPackage) -> str:
         return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
@@ -113,6 +121,8 @@ class Syncer:
         open_wps = self.op.list_work_packages(
             filters=self.cfg.openproject_filters, project=self.cfg.openproject_project
         )
+        if self.cfg.sync_children:
+            open_wps = self._load_children(open_wps, result)
         open_by_id = {wp.id: wp for wp in open_wps}
         log.info("OpenProject: %d open work packages", len(open_by_id))
 
@@ -163,6 +173,8 @@ class Syncer:
                         continue
                     if found is not None:
                         done_in[t.name] = found
+            if not done_in and self._children_known:
+                self._sync_steps(wp, usable, active, result)
             if done_in:
                 self._finish_from_target(wp, done_in, usable, active, result)
 
@@ -177,6 +189,125 @@ class Syncer:
 
         return result
 
+    # -- children as steps ---------------------------------------------
+    def _load_children(self, open_wps: list[WorkPackage], result: SyncResult) -> list[WorkPackage]:
+        """Attach each work package's children; return the work packages that get a task.
+
+        A child that is in the list itself (assigned to you, matching the filter) is shown
+        only as a step of its parent. Only one level: a step's own children are ignored,
+        unless they are in the list, where they get a task of their own.
+        """
+        open_ids = {w.id for w in open_wps}
+        by_id = {w.id: w for w in open_wps}
+
+        def is_step(w: WorkPackage, seen=()) -> bool:
+            parent = by_id.get(w.parent_id) if w.parent_id in open_ids else None
+            if parent is None or parent.id in seen:
+                return False
+            return not is_step(parent, (*seen, w.id))  # the child of a step is not a step
+
+        self._step_parent = {w.id: w.parent_id for w in open_wps if is_step(w)}
+        top = [w for w in open_wps if w.id not in self._step_parent]
+        try:
+            children = self.op.children_of([w.id for w in top])
+        except ApiError as e:
+            # Without the children, every step would look removed: leave steps alone.
+            self._error(result, f"OpenProject: could not read child work packages, steps not synced: {e}")
+            return top
+        parents = {w.id: w for w in top}
+        for child in sorted(children, key=lambda c: c.id):
+            parent = parents.get(child.parent_id)
+            if parent is None:
+                continue
+            if self.op.is_closed(child):
+                self._closed_children.setdefault(parent.id, []).append(child)
+            else:
+                parent.children.append(child)
+        self._children_known = True
+        return top
+
+    def _sync_steps(self, wp: WorkPackage, usable: list[Target], active, result: SyncResult) -> None:
+        """Bring the steps of each app's task in line with the work package's children.
+
+        Ticked in any app -> close the child (then every app ticks it). Closed in
+        OpenProject -> tick it. A finished step is unlinked, so it is left alone after
+        that and a reopened child gets a new step. New child -> add a step; renamed ->
+        rename it; no longer a child -> remove the step.
+        """
+        tasks = [(t, active[t.name][wp.id]) for t in usable
+                 if t.name not in self._signed_out and wp.id in active[t.name]]
+        if not tasks:
+            return
+        steps = {t.name: t.steps(task) for t, task in tasks}
+
+        for child in list(wp.children):
+            ticked_in = sorted(t.name for t, _ in tasks
+                               if child.id in steps[t.name] and t.step_done(steps[t.name][child.id]))
+            if ticked_in:
+                self._close_child(wp, child, ticked_in, result)
+
+        children = [*wp.children, *self._closed_children.get(wp.id, [])]
+        for t, task in tasks:
+            linked = dict(steps[t.name])
+            changed = False
+            try:
+                for child in children:
+                    step = linked.pop(child.id, None)
+                    closed = self.op.is_closed(child)
+                    if step is None:
+                        if not closed:
+                            log.info("%s: add step #%d to the task for #%d", t.name, child.id, wp.id)
+                            changed = True
+                            if not self.dry_run:
+                                t.add_step(task, child)
+                        continue
+                    done = t.step_done(step)
+                    if closed:
+                        log.info("%s: step #%d of #%d is done -> %s", t.name, child.id, wp.id,
+                                 "unlink it" if done else "tick it")
+                        changed = True
+                        if not self.dry_run:
+                            (t.unlink_step if done else t.tick_step)(task, step)
+                    elif done:
+                        pass  # closing the child failed above; the next run tries again
+                    elif t.step_renamed(step, child):
+                        log.info("%s: rename step #%d of #%d", t.name, child.id, wp.id)
+                        changed = True
+                        if not self.dry_run:
+                            t.rename_step(task, step, child)
+                for child_id, step in linked.items():
+                    log.info("%s: #%d is no longer a child of #%d -> remove its step", t.name, child_id, wp.id)
+                    changed = True
+                    if not self.dry_run:
+                        t.remove_step(task, step)
+            except ApiError as e:
+                self._item_error(t, wp.id, e, result)
+            if changed and wp.id not in result.updated[t.name]:
+                result.updated[t.name].append(wp.id)
+
+    def _close_child(self, wp: WorkPackage, child: WorkPackage, names: list[str], result: SyncResult) -> None:
+        status = self.op.status_by_name(self.cfg.openproject_done_status)
+        if status is None:
+            self._error(result, f"work package #{child.id}: status {self.cfg.openproject_done_status!r} "
+                                "not found; set OPENPROJECT_DONE_STATUS")
+            return
+        shown = ", ".join(names)
+        log.info("Step ticked in %s -> set #%d (child of #%d) to %r", shown, child.id, wp.id, status["name"])
+        if self.dry_run:
+            result.closed_in_openproject.append(child.id)
+            return
+        try:
+            self.op.set_status(child, status["_links"]["self"]["href"])
+        except ApiError as e:
+            self._error(result, f"work package #{child.id}: {e}")  # stays ticked: tried again next run
+            return
+        if self.cfg.comment_on_close:
+            try:
+                self.op.add_comment(child.id, f"Completed in {shown} (synced by task-connect).")
+            except ApiError as e:
+                log.warning("Could not comment on #%d: %s", child.id, e)
+        result.closed_in_openproject.append(child.id)
+
     # -- safety brake --------------------------------------------------
     def _lookup(self, wp_id: int) -> WorkPackage | None:
         if wp_id not in self._wp_cache:
@@ -188,8 +319,8 @@ class Syncer:
         removals: set[int] = set()
         for t in usable:
             for wp_id in active[t.name]:
-                if wp_id in open_ids or wp_id in removals:
-                    continue
+                if wp_id in open_ids or wp_id in removals or wp_id in self._step_parent:
+                    continue  # a child now shown as a step is expected to lose its task
                 try:
                     wp = self._lookup(wp_id)
                 except ApiError:
@@ -377,6 +508,12 @@ class Syncer:
                 self._item_error(t, wp.id, e, result)
 
     def _handle_no_longer_open(self, t: Target, wp_id: int, task: dict, result: SyncResult) -> None:
+        if wp_id in self._step_parent:
+            log.info("#%d is now a step of #%d -> delete its own %s task", wp_id, self._step_parent[wp_id], t.name)
+            if not self.dry_run:
+                t.delete(task)
+            result.removed[t.name].append(wp_id)
+            return
         wp = self._lookup(wp_id)
         if wp is not None and self.op.is_closed(wp):
             log.info("#%d closed in OpenProject -> complete %s task", wp_id, t.name)
