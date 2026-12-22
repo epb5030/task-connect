@@ -148,6 +148,8 @@ The workflow reads its settings from one 1Password item through a
    | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
    | `TWO_WAY_DUE_DATES` | `variables` | `true`/`false`; default `false` |
    | `SYNC_CHILDREN` | `variables` | `true`/`false`; default `false` |
+   | `OVERDUE_DIFFICULTY` | `variables` | e.g. `hard` or `+1`; default off |
+   | `TZ` | `variables` | e.g. `Europe/Berlin`; default `UTC` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -268,6 +270,8 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `OPENPROJECT_IN_PROGRESS_STATUS` | *(off)* | Status set when you start a task, e.g. `In progress` (see *Started tasks*) |
 | `OPENPROJECT_FILTERS` | assigned to me, open | OpenProject API filter JSON choosing what to sync |
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
+| `OVERDUE_DIFFICULTY` | *(off)* | Raise the Habitica difficulty of overdue To-Dos: `2` or `hard`, or `+1` for one step up (see *Overdue tasks*) |
+| `TZ` | `UTC` | Time zone that decides which day is today for overdue tasks, e.g. `Europe/Berlin` |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed, or its due date moved, from a task app |
 | `TWO_WAY_DUE_DATES` | `false` | Copy a due date moved in a task app to the work package (see *Two-way due dates*) |
@@ -342,6 +346,29 @@ Leave that line as it is.
 
 Habitica stores a due date as a time. A date picked in the Habitica app is read as the day
 it shows in time zones from UTC−11 to UTC+11.
+
+### Overdue tasks
+
+With `OVERDUE_DIFFICULTY` set, a To-Do whose work package is past its due date gets a higher
+Habitica difficulty, so finishing it is worth more and it stands out in your list.
+
+- **The value:** a difficulty, `0.1`/`trivial`, `1`/`easy`, `1.5`/`medium` or `2`/`hard`,
+  or steps up from the difficulty `PRIORITY_MAP` gives it: `+1`, `+2` or `+3` (capped at
+  hard). It is never lowered: with `OVERDUE_DIFFICULTY=easy`, a `High` work package stays
+  medium.
+- **Overdue** means the due date is before today. A task due today is not overdue yet.
+  Today is the date in `TZ` (default `UTC`); set it to your own time zone, such as
+  `TZ=Europe/Berlin`, or tasks turn overdue at midnight UTC instead of yours.
+- **Back to normal:** when the due date moves into the future again, the next run sets the
+  difficulty from `PRIORITY_MAP` again. When the work package closes, its To-Do is finished
+  as usual.
+- It needs no extra API requests. It only changes what the existing update compares, so a
+  To-Do changes difficulty on the first run after midnight.
+- **Google Tasks** has no difficulty (and its API has no star), so nothing changes there.
+  Google already shows overdue dates in red.
+
+Habitica also turns a To-Do redder on its own the longer it stays undone. This comes on top
+of that.
 
 ### Child work packages as steps
 

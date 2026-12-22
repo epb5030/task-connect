@@ -251,7 +251,7 @@ ALL_KEYS = [
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
     "OPENPROJECT_IN_PROGRESS_STATUS",
-    "TWO_WAY_DUE_DATES", "SYNC_CHILDREN",
+    "TWO_WAY_DUE_DATES", "SYNC_CHILDREN", "OVERDUE_DIFFICULTY", "TZ",
 ]
 
 
@@ -411,3 +411,35 @@ def test_sync_children_setting(monkeypatch):
     assert Config.from_env().sync_children is False
     set_env(monkeypatch, {**base, "SYNC_CHILDREN": "true"})
     assert Config.from_env().sync_children is True
+
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("", None), ("2", ("set", 2.0)), ("1.5", ("set", 1.5)), ("Hard", ("set", 2.0)),
+    ("trivial", ("set", 0.1)), ("+1", ("up", 1)), ("+3", ("up", 3)),
+])
+def test_overdue_difficulty_setting(monkeypatch, value, expected):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t", "OVERDUE_DIFFICULTY": value}
+    set_env(monkeypatch, base)
+    assert Config.from_env().overdue_difficulty == expected
+
+
+@pytest.mark.parametrize("value", ["3", "very hard", "+4", "+0", "-1"])
+def test_overdue_difficulty_rejects_other_values(monkeypatch, value):
+    set_env(monkeypatch, {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+                          "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t", "OVERDUE_DIFFICULTY": value})
+    with pytest.raises(ConfigError, match="OVERDUE_DIFFICULTY"):
+        Config.from_env()
+
+
+def test_tz_is_checked_only_when_overdue_is_on(monkeypatch):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t", "TZ": "Mars/Olympus"}
+    set_env(monkeypatch, base)
+    Config.from_env()  # off: an odd TZ is not our business
+    set_env(monkeypatch, {**base, "OVERDUE_DIFFICULTY": "+1"})
+    with pytest.raises(ConfigError, match="TZ"):
+        Config.from_env()
+    set_env(monkeypatch, {**base, "OVERDUE_DIFFICULTY": "+1", "TZ": "Europe/Berlin"})
+    assert Config.from_env().timezone == "Europe/Berlin"

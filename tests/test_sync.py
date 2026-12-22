@@ -1112,3 +1112,93 @@ def test_a_ticked_step_also_counts_as_started(cfg):
         {"id": "c2", "text": "Step 2 [#52]", "completed": False}])])
     run(progress(kids(cfg)), op, hab)
     assert op.status_changes == [(5, DOING, 3)]
+
+
+
+# ------------------------------------------------------------ overdue tasks
+from datetime import date  # noqa: E402
+
+from task_connect.targets import overdue_difficulty  # noqa: E402
+
+TODAY = date(2026, 12, 22)
+
+
+def run_overdue(cfg, op, hab, setting, today=TODAY):
+    target = HabiticaTarget(hab, cfg.alias_prefix, cfg.priority_map, cfg.score_on_openproject_close,
+                            overdue_difficulty=setting, today=lambda: today)
+    return Syncer(cfg, op, [target]).run()
+
+
+def test_overdue_is_off_unless_configured(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-01")])
+    hab = FakeHabitica()
+    run_overdue(cfg, op, hab, None)
+    assert hab.created[0]["priority"] == 1  # Normal -> easy, however late
+
+
+def test_overdue_task_is_created_harder(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-21")])
+    hab = FakeHabitica()
+    run_overdue(cfg, op, hab, ("set", 2.0))
+    assert hab.created[0]["priority"] == 2
+
+
+def test_due_today_or_later_is_not_overdue(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-22"), wp(6, due_date="2027-01-05"), wp(7)])
+    hab = FakeHabitica()
+    run_overdue(cfg, op, hab, ("set", 2.0))
+    assert [c["priority"] for c in hab.created] == [1, 1, 1]
+
+
+def test_becomes_overdue_then_back_to_normal(cfg):
+    w = wp(5, due_date="2026-12-21")
+    op = FakeOpenProject([w])
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task", "priority": 1, "date": "2026-12-21",
+                               "notes": "OpenProject #5 · Demo\nhttps://op.example/work_packages/5"}])
+    result = run_overdue(cfg, op, hab, ("up", 1))
+    assert hab.updated == [("a", {"priority": 1.5})] and result.updated[HAB] == [5]
+    run_overdue(cfg, op, hab, ("up", 1))  # nothing more while it stays overdue
+    assert len(hab.updated) == 1
+    w.due_date = "2027-01-10"  # moved into the future in OpenProject
+    run_overdue(cfg, op, hab, ("up", 1))
+    assert hab.updated[-1] == ("a", {"date": "2027-01-10", "priority": 1})
+
+
+def test_the_next_day_it_turns_overdue(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-22")])
+    hab = FakeHabitica()
+    run_overdue(cfg, op, hab, ("set", 2.0))
+    run_overdue(cfg, op, hab, ("set", 2.0), today=date(2026, 12, 23))
+    assert hab.updated == [("new-1", {"priority": 2.0})]
+
+
+def test_overdue_difficulty_steps_and_caps():
+    assert overdue_difficulty(0.1, ("up", 1)) == 1.0
+    assert overdue_difficulty(1, ("up", 2)) == 2.0
+    assert overdue_difficulty(1.5, ("up", 3)) == 2.0  # capped at hard
+    assert overdue_difficulty(1.5, ("set", 1.0)) == 1.5  # never lowered
+    assert overdue_difficulty(1.2, ("up", 1)) == 1.5  # custom PRIORITY_MAP value
+
+
+def test_google_tasks_are_unchanged_when_overdue(cfg):
+    op = FakeOpenProject([wp(5, due_date="2026-12-01")])
+    goo = FakeGoogle()
+    targets = [GoogleTasksTarget(goo)]
+    Syncer(replace(cfg, overdue_difficulty=("set", 2.0)), op, targets).run()
+    assert "priority" not in goo.inserted[0]
+
+
+def test_tz_decides_which_day_is_today(cfg, monkeypatch):
+    import datetime as real
+    import task_connect.targets as targets_module
+
+    class Frozen(real.datetime):
+        @classmethod
+        def now(cls, tz=None):  # 22 Dec, 20:00 UTC: already 23 Dec in Auckland
+            return real.datetime(2026, 12, 22, 20, 0, tzinfo=real.timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(targets_module, "datetime", Frozen)
+    w = wp(5, due_date="2026-12-22")
+    for tz, expected in (("UTC", 1), ("Pacific/Auckland", 2)):
+        hab = HabiticaTarget(FakeHabitica(), overdue_difficulty=("set", 2.0), tz=tz)
+        assert hab.difficulty(w) == expected, tz
