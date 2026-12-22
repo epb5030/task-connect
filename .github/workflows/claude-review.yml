@@ -4,6 +4,8 @@ name: Claude code review
 # commits to the PR branch, and leaves one summary comment. Comment "@claude <request>"
 # on a PR to ask for more. Runs on the Claude subscription (CLAUDE_CODE_OAUTH_TOKEN).
 # PRs from forks are skipped: they never get the token and can't make it push.
+# Bot-authored PRs (Dependabot, Renovate) are skipped too: GitHub doesn't give
+# Dependabot runs the repo secrets, and the action refuses non-human actors.
 
 on:
   pull_request:
@@ -23,6 +25,7 @@ jobs:
       (github.event_name == 'pull_request' &&
         !github.event.pull_request.draft &&
         github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.type != 'Bot' &&
         github.actor != 'github-actions[bot]') ||
       (github.event_name != 'pull_request' &&
         contains(github.event.comment.body, '@claude') &&
