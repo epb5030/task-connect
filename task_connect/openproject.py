@@ -103,11 +103,20 @@ class OpenProjectClient:
         return self._parse(data) if data else None
 
     def set_status(self, wp: WorkPackage, status_href: str) -> None:
-        self._request(
+        data = self._request(
             "PATCH",
             f"/api/v3/work_packages/{wp.id}",
             json={"lockVersion": wp.lock_version, "_links": {"status": {"href": status_href}}},
         )
+        wp.status_href = status_href
+        if data and "lockVersion" in data:
+            wp.lock_version = int(data["lockVersion"])  # so a later change in this run isn't refused
+
+    def list_comments(self, wp_id: int) -> list[str]:
+        """The raw text of the work package's comments, oldest first."""
+        data = self._request("GET", f"/api/v3/work_packages/{wp_id}/activities") or {}
+        items = data.get("_embedded", {}).get("elements", [])
+        return [((a.get("comment") or {}).get("raw") or "") for a in items]
 
     def add_comment(self, wp_id: int, text: str) -> None:
         self._request(

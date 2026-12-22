@@ -65,6 +65,10 @@ class Target:
         """Create a task. Returns an already completed linked task if one turns up."""
         raise NotImplementedError
 
+    def task_started(self, task: dict) -> bool:
+        """Whether you have started the task (OPENPROJECT_IN_PROGRESS_STATUS)."""
+        return False
+
     def changes(self, task: dict, wp: WorkPackage) -> dict:
         """Fields that differ from the work package (app field names)."""
         raise NotImplementedError
@@ -126,6 +130,9 @@ class HabiticaTarget(Target):
             if wp_id is not None and wp_id not in active:
                 completed[wp_id] = task
         return active, completed
+
+    def task_started(self, task):
+        return any(item.get("completed") for item in task.get("checklist") or [])
 
     def fields(self, wp: WorkPackage) -> dict:
         f = task_fields(wp)
@@ -212,6 +219,7 @@ class GoogleTasksTarget(Target):
         self.client = client
         self.list_title = list_title
         self._list_id: str | None = None
+        self._has_done_subtask: set[str] = set()  # ids of tasks with a completed subtask
 
     def list_id(self, create: bool = True) -> str | None:
         if self._list_id is None:
@@ -236,6 +244,8 @@ class GoogleTasksTarget(Target):
         active: dict[int, dict] = {}
         completed: dict[int, dict] = {}
         for task in self.client.tasks(list_id):
+            if task.get("parent") and task.get("status") == "completed" and not task.get("deleted"):
+                self._has_done_subtask.add(task["parent"])
             wp_id = self.linked_id(task)
             if wp_id is None:
                 continue
@@ -244,6 +254,9 @@ class GoogleTasksTarget(Target):
             else:
                 active[wp_id] = task
         return active, {k: v for k, v in completed.items() if k not in active}
+
+    def task_started(self, task):
+        return task.get("id") in self._has_done_subtask
 
     def fields(self, wp: WorkPackage) -> dict:
         f = task_fields(wp)

@@ -54,6 +54,7 @@ class Config:
     openproject_project: str | None = None
     openproject_filters: list | None = None
     openproject_done_status: str = "Closed"
+    openproject_in_progress_status: str | None = None  # unset: feature off
     habitica_url: str = "https://habitica.com"
     alias_prefix: str = "op"
     priority_map: dict = field(default_factory=lambda: dict(DEFAULT_PRIORITY_MAP))
@@ -133,6 +134,7 @@ class Config:
             openproject_project=_env("OPENPROJECT_PROJECT") or None,
             openproject_filters=filters,
             openproject_done_status=_env("OPENPROJECT_DONE_STATUS", "Closed"),
+            openproject_in_progress_status=_env("OPENPROJECT_IN_PROGRESS_STATUS") or None,
             habitica_url=_env("HABITICA_URL", "https://habitica.com").rstrip("/"),
             alias_prefix=alias_prefix,
             priority_map=priority_map,

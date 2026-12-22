@@ -62,6 +62,15 @@ def cmd_check(config: Config) -> int:
             names = ", ".join(sorted(s["name"] for s in op.statuses().values()))
             print(f"OpenProject: done status {config.openproject_done_status!r} NOT found. Available: {names}")
             ok = False
+        if config.openproject_in_progress_status:
+            started = op.status_by_name(config.openproject_in_progress_status)
+            if started:
+                print(f"OpenProject: in-progress status {started['name']!r} found")
+            else:
+                print(f"OpenProject: in-progress status {config.openproject_in_progress_status!r} NOT found")
+                ok = False
+            if not any(s.get("isDefault") for s in op.statuses().values()):
+                print("OpenProject: no default status found, so no work package will be moved to in progress")
         wps = op.list_work_packages(config.openproject_filters, config.openproject_project)
         print(f"OpenProject: {len(wps)} work packages match the filter")
     except ApiError as e:

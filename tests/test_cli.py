@@ -90,6 +90,25 @@ def test_check_fails_on_expired_sign_in(monkeypatch, capsys):
     assert "Google Tasks: FAILED - Google sign-in failed: the Google sign-in has expired" in out
 
 
+class StatusOP(FakeOP):
+    def status_by_name(self, name):
+        return {"closed": {"name": "Closed"}, "in progress": {"name": "In progress"}}.get(name.lower())
+
+    def statuses(self):
+        return {"/s/1": {"name": "New", "isDefault": True}}
+
+
+def test_check_verifies_the_in_progress_status(monkeypatch, capsys):
+    setup(monkeypatch)
+    monkeypatch.setattr(cli, "build", lambda config: (StatusOP(), [FakeTarget()]))
+    monkeypatch.setenv("OPENPROJECT_IN_PROGRESS_STATUS", "In progress")
+    assert cli.main(["--env-file", "/nonexistent", "check"]) == 0
+    assert "in-progress status 'In progress' found" in capsys.readouterr().out
+    monkeypatch.setenv("OPENPROJECT_IN_PROGRESS_STATUS", "Doing")
+    assert cli.main(["--env-file", "/nonexistent", "check"]) == 1
+    assert "in-progress status 'Doing' NOT found" in capsys.readouterr().out
+
+
 # ------------------------------------------------- watch, stopping and health
 import json
 import os

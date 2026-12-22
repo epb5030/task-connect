@@ -250,6 +250,7 @@ ALL_KEYS = [
     "OPENPROJECT_URL", "OPENPROJECT_API_KEY", "HABITICA_USER_ID", "HABITICA_API_TOKEN",
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
+    "OPENPROJECT_IN_PROGRESS_STATUS",
 ]
 
 
@@ -305,3 +306,27 @@ def test_config_safety_brake_limits(monkeypatch):
                           "MAX_REMOVAL_PERCENT": "150"})
     with pytest.raises(ConfigError, match="MAX_REMOVAL_PERCENT"):
         Config.from_env()
+
+
+def test_openproject_comments_and_lock_version_after_a_status_change():
+    session = FakeSession([
+        FakeResponse(body={"total": 1, "_embedded": {"elements": [wp_json(9)]}}),
+        FakeResponse(body={"id": 9, "lockVersion": 3}),
+        FakeResponse(body={"_embedded": {"elements": [
+            {"comment": {"raw": "Looks good"}}, {"comment": {"raw": ""}}, {}]}}),
+    ])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    [w] = op.list_work_packages()
+    op.set_status(w, "/api/v3/statuses/7")
+    assert (w.status_href, w.lock_version) == ("/api/v3/statuses/7", 3)
+    assert op.list_comments(9) == ["Looks good", "", ""]
+    assert session.calls[2][1] == "https://op.example/api/v3/work_packages/9/activities"
+
+
+def test_in_progress_status_setting(monkeypatch):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"}
+    set_env(monkeypatch, base)
+    assert Config.from_env().openproject_in_progress_status is None
+    set_env(monkeypatch, {**base, "OPENPROJECT_IN_PROGRESS_STATUS": "In progress"})
+    assert Config.from_env().openproject_in_progress_status == "In progress"

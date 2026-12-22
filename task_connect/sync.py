@@ -14,6 +14,9 @@ Rules applied on each run, for every enabled target (Habitica, Google Tasks):
   * Linked open task whose work package was deleted, or no longer matches the
     filter (e.g. reassigned to someone else) -> delete the task
 
+With ``OPENPROJECT_IN_PROGRESS_STATUS``, a work package still in its initial status
+moves to that status once you start its task (see ``_mark_started``).
+
 How each target stores the link is described in ``targets.py``.
 
 Safety brake: before anything is written, the run works out which tasks it would
@@ -41,6 +44,11 @@ log = logging.getLogger(__name__)
 # The percentage limit only applies from this many removals on, so removing
 # 1 of 2 linked tasks is not treated as a mass removal.
 PERCENT_RULE_MIN_REMOVALS = 3
+
+# Start of the comment left when a work package is moved to in progress; also how a
+# later run knows it was already done.
+STARTED_COMMENT = "Started in "
+SYNC_SIGNATURE = "(synced by task-connect)."
 
 
 class SafetyBrakeError(Exception):
@@ -90,6 +98,7 @@ class Syncer:
         self.allow_mass_removal = allow_mass_removal
         self._wp_cache: dict[int, WorkPackage | None] = {}
         self._signed_out: set[str] = set()  # targets whose sign-in failed this run
+        self._in_progress: dict | None = None  # the in-progress status, when configured and found
 
     def _label(self, wp: WorkPackage) -> str:
         return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
@@ -125,8 +134,19 @@ class Syncer:
         # Nothing has been written yet: check the planned removals first.
         self._check_safety_brake(open_wps, usable, active)
 
+        if self.cfg.openproject_in_progress_status:
+            self._in_progress = self.op.status_by_name(self.cfg.openproject_in_progress_status)
+            if self._in_progress is None:
+                self._error(
+                    result,
+                    f"status {self.cfg.openproject_in_progress_status!r} not found; "
+                    "check OPENPROJECT_IN_PROGRESS_STATUS",
+                )
+
         for wp in open_wps:
             done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
+            if not done_in and self._in_progress is not None:
+                self._mark_started(wp, usable, active, result)
             if not done_in:
                 for t in usable:
                     if t.name in self._signed_out:
@@ -221,6 +241,45 @@ class Syncer:
         if found is None:
             result.created[t.name].append(wp.id)
         return found
+
+    def _mark_started(self, wp: WorkPackage, usable: list[Target], active, result: SyncResult) -> None:
+        """Move a work package you started (a checklist item or subtask done) to in progress.
+
+        Only from the initial status (OpenProject's default status, e.g. "New"), so a
+        work package is never moved back. A comment records it; a work package that
+        already has that comment is left alone, so it happens once even if someone sets
+        the status back to "New" later.
+        """
+        status = self.op.statuses().get(wp.status_href or "") or {}
+        if not status.get("isDefault"):
+            return
+        started_in = sorted(
+            t.name for t in usable
+            if t.name not in self._signed_out
+            and wp.id in active[t.name]
+            and t.task_started(active[t.name][wp.id])
+        )
+        if not started_in:
+            return
+        names = ", ".join(started_in)
+        target = self._in_progress
+        try:
+            if any(c.startswith(STARTED_COMMENT) and c.rstrip().endswith(SYNC_SIGNATURE)
+                   for c in self.op.list_comments(wp.id)):
+                return  # done before
+            log.info("Task started in %s -> set #%d to %r", names, wp.id, target["name"])
+            if self.dry_run:
+                return
+            comment = f"{STARTED_COMMENT}{names} (synced by task-connect)."
+            try:
+                self.op.set_status(wp, target["_links"]["self"]["href"])
+            except ApiError as e:
+                # Still leave the comment: your team sees it, and it isn't tried again.
+                self._error(result, f"work package #{wp.id}: could not set status {target['name']!r}: {e}")
+                comment = f"{STARTED_COMMENT}{names}; status {target['name']!r} could not be set (synced by task-connect)."
+            self.op.add_comment(wp.id, comment)
+        except ApiError as e:
+            self._error(result, f"work package #{wp.id}: {e}")
 
     def _finish_from_target(self, wp, done_in, usable, active, result) -> None:
         """A task was completed in a target: close the work package, then finish the others."""
