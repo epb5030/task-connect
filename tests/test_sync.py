@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from task_connect.config import Config
@@ -10,6 +12,7 @@ from task_connect.targets import GoogleTasksTarget, HabiticaTarget
 
 OPEN = "/api/v3/statuses/1"
 CLOSED = "/api/v3/statuses/12"
+DOING = "/api/v3/statuses/7"
 HAB = "Habitica"
 GOO = "Google Tasks"
 
@@ -47,9 +50,16 @@ class FakeOpenProject:
 
     def statuses(self):
         return {
-            OPEN: {"name": "New", "isClosed": False, "_links": {"self": {"href": OPEN}}},
+            OPEN: {"name": "New", "isClosed": False, "isDefault": True, "_links": {"self": {"href": OPEN}}},
+            DOING: {"name": "In progress", "isClosed": False, "_links": {"self": {"href": DOING}}},
             CLOSED: {"name": "Closed", "isClosed": True, "_links": {"self": {"href": CLOSED}}},
         }
+
+    fail_progress = False
+
+    def list_comments(self, wp_id):
+        self.comment_reads = getattr(self, "comment_reads", 0) + 1
+        return [text for i, text in self.comments if i == wp_id]
 
     def status_by_name(self, name):
         return next((s for s in self.statuses().values() if s["name"].lower() == name.lower()), None)
@@ -58,9 +68,11 @@ class FakeOpenProject:
         return self.statuses()[w.status_href]["isClosed"]
 
     def set_status(self, w, href):
-        if self.fail_status:
+        if self.fail_status or (self.fail_progress and href == DOING):
             raise ApiError("OpenProject", 422, "Status is invalid")
         self.status_changes.append((w.id, href, w.lock_version))
+        w.status_href = href
+        w.lock_version += 1
 
     def add_comment(self, wp_id, text):
         self.comments.append((wp_id, text))
@@ -564,6 +576,111 @@ def test_sign_in_failing_mid_run_is_reported_once_and_skips_the_rest(cfg):
 
 
 
+# ------------------------------------------------------- in-progress status
+def progress(cfg):
+    return replace(cfg, openproject_in_progress_status="In progress")
+
+
+def hab_todo(checklist=(), **kw):
+    return {"id": "a", "alias": "op-5", "text": "Task", "notes": "", "priority": 1,
+            "checklist": [{"id": f"c{i}", "text": f"step {i}", "completed": done}
+                          for i, done in enumerate(checklist)], **kw}
+
+
+def test_in_progress_is_off_unless_configured(cfg):
+    op = FakeOpenProject([wp(5)])
+    run(cfg, op, FakeHabitica(todos=[hab_todo([True])]))
+    assert op.status_changes == [] and not hasattr(op, "comment_reads")
+
+
+def test_ticked_checklist_item_moves_new_work_package_to_in_progress(cfg):
+    w = wp(5)
+    op = FakeOpenProject([w])
+    result = run(progress(cfg), op, FakeHabitica(todos=[hab_todo([True, False])]))
+    assert op.status_changes == [(5, DOING, 3)]
+    assert op.comments == [(5, "Started in Habitica (synced by task-connect).")]
+    assert not result.errors
+
+
+def test_happens_once_even_if_set_back_to_new(cfg):
+    w = wp(5)
+    op = FakeOpenProject([w])
+    hab = FakeHabitica(todos=[hab_todo([True])])
+    run(progress(cfg), op, hab)
+    w.status_href = OPEN  # someone moves it back in OpenProject
+    run(progress(cfg), op, hab)
+    assert op.status_changes == [(5, DOING, 3)]  # not moved again
+    assert len(op.comments) == 1
+
+
+def test_nothing_ticked_does_nothing(cfg):
+    op = FakeOpenProject([wp(5)])
+    run(progress(cfg), op, FakeHabitica(todos=[hab_todo([False, False])]))
+    assert op.status_changes == [] and not getattr(op, "comment_reads", 0)
+
+
+def test_work_package_past_the_initial_status_is_never_moved(cfg):
+    op = FakeOpenProject([wp(5, status=DOING)])
+    run(progress(cfg), op, FakeHabitica(todos=[hab_todo([True])]))
+    assert op.status_changes == [] and not getattr(op, "comment_reads", 0)
+
+
+def test_completed_subtask_in_google_counts_as_started(cfg):
+    op = FakeOpenProject([wp(5)])
+    goo = FakeGoogle(tasks=[
+        gtask("g1", 5),
+        {"id": "s1", "parent": "g1", "title": "step", "status": "completed"},
+    ])
+    run(progress(cfg), op, google=goo)
+    assert op.status_changes == [(5, DOING, 3)]
+    assert op.comments == [(5, "Started in Google Tasks (synced by task-connect).")]
+
+
+def test_open_subtask_does_not_count(cfg):
+    op = FakeOpenProject([wp(5)])
+    goo = FakeGoogle(tasks=[gtask("g1", 5), {"id": "s1", "parent": "g1", "title": "step", "status": "needsAction"}])
+    run(progress(cfg), op, google=goo)
+    assert op.status_changes == []
+
+
+def test_refused_status_change_is_reported_once(cfg):
+    op = FakeOpenProject([wp(5)])
+    op.fail_progress = True
+    hab = FakeHabitica(todos=[hab_todo([True])])
+    result = run(progress(cfg), op, hab)
+    assert len(result.errors) == 1 and "could not set status 'In progress'" in result.errors[0]
+    assert "could not be set" in op.comments[0][1]
+    result = run(progress(cfg), op, hab)  # the comment stops it from trying every run
+    assert not result.errors and len(op.comments) == 1
+
+
+def test_unknown_in_progress_status_is_an_error(cfg):
+    op = FakeOpenProject([wp(5)])
+    result = run(replace(cfg, openproject_in_progress_status="Doing"), op,
+                 FakeHabitica(todos=[hab_todo([True])]))
+    assert any("'Doing' not found" in e for e in result.errors)
+    assert op.status_changes == []
+
+
+def test_completed_task_closes_instead_of_starting(cfg):
+    op = FakeOpenProject([wp(5)])
+    run(progress(cfg), op, FakeHabitica(todos=[hab_todo([True], completed=True)]))
+    assert [href for _, href, _ in op.status_changes] == [CLOSED]
+
+
+def test_started_dry_run_changes_nothing(cfg):
+    op = FakeOpenProject([wp(5)])
+    run(progress(cfg), op, FakeHabitica(todos=[hab_todo([True])]), dry_run=True)
+    assert op.status_changes == [] and op.comments == []
+
+
+def test_a_persons_comment_starting_the_same_way_does_not_block_it(cfg):
+    op = FakeOpenProject([wp(5)])
+    op.comments.append((5, "Started in the morning, see notes"))
+    run(progress(cfg), op, FakeHabitica(todos=[hab_todo([True])]))
+    assert op.status_changes == [(5, DOING, 3)]
+
+
 # ------------------------------------------------------- two-way due dates
 from dataclasses import replace  # noqa: E402
 
@@ -751,3 +868,17 @@ def test_habitica_day_rounds_to_the_nearest_utc_midnight():
     assert habitica_day("2026-12-29T23:00:00.000Z") == "2026-12-30"   # picked in Berlin
     assert habitica_day("2026-12-30T05:00:00.000Z") == "2026-12-30"   # picked in New York
     assert habitica_day("2026-12-29T13:00:00.000Z") == "2026-12-30"   # picked in Auckland (UTC+11)
+
+
+def test_started_and_due_date_moved_in_the_same_run(cfg):
+    # Both features patch the work package; the second patch must use the new lock version.
+    c = replace(two_way(cfg), openproject_in_progress_status="In progress")
+    w, op, hab, _ = synced_pair(c)
+    task = next(iter(hab.tasks.values()))
+    task["date"] = "2027-04-01"
+    task["checklist"] = [{"id": "c1", "text": "step", "completed": True}]
+    result = two_way_run(c, op, hab)
+    assert op.status_changes == [(5, DOING, 3)]
+    assert op.due_changes == [(5, "2027-04-01", 4)]
+    assert w.status_href == DOING and w.due_date == "2027-04-01"
+    assert not result.errors

@@ -26,8 +26,9 @@ it left off.
   you delete it, the tool no longer recognises the task and creates a new one.
 
 OpenProject is the source of truth for the task details. If you rename a linked task, the
-next sync puts back the OpenProject title. Completing it is the only change that flows back
-to OpenProject, unless you turn on [two-way due dates](#two-way-due-dates).
+next sync puts back the OpenProject title. Completing it is the main change that flows back
+to OpenProject. Starting it can too (see [Started tasks](#started-tasks)), and so can its
+due date if you turn on [two-way due dates](#two-way-due-dates).
 
 ## Setup
 
@@ -138,6 +139,7 @@ The workflow reads its settings from one 1Password item through a
    | `TS_OAUTH_SECRET` | *(none)* | Tailscale OAuth client secret |
    | `OPENPROJECT_FILTERS` | `variables` | Filter JSON (see *Settings*); default: assigned to me, open |
    | `OPENPROJECT_DONE_STATUS` | `variables` | Done status; default `Closed` |
+   | `OPENPROJECT_IN_PROGRESS_STATUS` | `variables` | In-progress status, e.g. `In progress`; default off |
    | `LOG_TASK_TITLES` | `variables` | `true`/`false`; default `false` |
    | `OPENPROJECT_PROJECT` | `variables` | One project; default: all projects |
    | `GOOGLE_TASKLIST` | `variables` | Google task list name; default `OpenProject` |
@@ -261,6 +263,7 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `GOOGLE_TASKLIST` | `OpenProject` | Google task list used for synced tasks |
 | `OPENPROJECT_PROJECT` | all projects | Only sync this project (identifier or id) |
 | `OPENPROJECT_DONE_STATUS` | `Closed` | Status set when you check the To-Do off |
+| `OPENPROJECT_IN_PROGRESS_STATUS` | *(off)* | Status set when you start a task, e.g. `In progress` (see *Started tasks*) |
 | `OPENPROJECT_FILTERS` | assigned to me, open | OpenProject API filter JSON choosing what to sync |
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
@@ -289,6 +292,28 @@ signed in: each project is listed with its `id` and `name`.
 A filter replaces the default one completely, so keep the `assignee` and `status` parts unless
 you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
 repository variable named `OPENPROJECT_FILTERS`.
+
+### Started tasks
+
+With `OPENPROJECT_IN_PROGRESS_STATUS` set (for example `In progress`), starting a task in
+your app moves its work package to that status, so your team sees you've started without
+you opening OpenProject.
+
+- **Started** means: in Habitica, at least one item of the To-Do's checklist is ticked; in
+  Google Tasks, at least one subtask of the task is completed.
+- **Only forward:** a work package moves only while it is in OpenProject's default status
+  for new work packages (usually `New`). One that is already further along, or closed, is
+  never touched.
+- **Once:** the work package gets the comment "Started in Habitica (synced by
+  task-connect)." That comment is the record: if someone later sets the work package back
+  to `New`, it stays there.
+- **OpenProject refuses the status** (its workflow may not allow `New → In progress` for
+  your role or type): the run reports an error once, and the comment says the status could
+  not be set. It is not tried again.
+- `task-connect check` confirms the status exists.
+
+Checking for that comment takes one extra request per run, and only for a work package that
+is still `New` with a started task.
 
 ### Two-way due dates
 
