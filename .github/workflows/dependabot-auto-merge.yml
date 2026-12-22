@@ -1,0 +1,44 @@
+name: Dependabot auto-merge
+
+# Turns on auto-merge for Dependabot PRs, so GitHub merges them once the required
+# checks on main (the "test" job) pass. Failing PRs stay open.
+#   - patch and minor updates of anything: auto-merge
+#   - major updates of GitHub Actions and Docker images: auto-merge (CI exercises them)
+#   - major updates of Python packages: left open for a human, with a comment
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Enable auto-merge
+        if: >-
+          steps.meta.outputs.update-type != 'version-update:semver-major' ||
+          steps.meta.outputs.package-ecosystem == 'github_actions' ||
+          steps.meta.outputs.package-ecosystem == 'docker'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Leave major Python updates for a human
+        if: >-
+          github.event.action == 'opened' &&
+          steps.meta.outputs.update-type == 'version-update:semver-major' &&
+          steps.meta.outputs.package-ecosystem != 'github_actions' &&
+          steps.meta.outputs.package-ecosystem != 'docker'
+        run: |
+          gh pr comment "$PR_URL" --body "Major version update of ${DEPS}: not merged automatically. Check the changelog, then merge by hand."
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

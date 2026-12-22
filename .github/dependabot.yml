@@ -1,16 +1,30 @@
 # Keeps pinned versions current: the Dockerfile's base-image digests,
 # the GitHub Actions versions and the Python lock file.
+# Each ecosystem's updates arrive as one grouped PR per week. Passing PRs are
+# merged automatically by .github/workflows/dependabot-auto-merge.yml.
 version: 2
 updates:
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # Minor and patch updates together; each major update gets its own PR,
+      # which is left for a human to merge.
+      python:
+        patterns: ["*"]
+        update-types: [minor, patch]

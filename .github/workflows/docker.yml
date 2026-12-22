@@ -19,6 +19,11 @@ on:
       - task_connect/**
       - .github/workflows/docker.yml
   workflow_dispatch:
+  # Weekly rebuild. Dependabot PRs are merged by auto-merge using GITHUB_TOKEN, and
+  # GitHub doesn't start workflows for those merges, so this picks them up (and any
+  # base-image security fixes).
+  schedule:
+    - cron: "17 5 * * 3"
 
 concurrency:
   group: docker-${{ github.ref }}
