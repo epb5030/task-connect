@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
@@ -252,6 +252,8 @@ def habitica_day(value: str | None) -> str | None:
         return value
     try:
         stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        # Round in UTC whatever offset the timestamp carries; no offset counts as UTC.
+        stamp = stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
     except ValueError:
         return value[:10]
     day = stamp.date()
