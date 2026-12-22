@@ -61,6 +61,7 @@ class Config:
     score_on_openproject_close: bool = True
     comment_on_close: bool = True
     log_task_titles: bool = True
+    two_way_due_dates: bool = False
     # Safety brake (see sync.py)
     max_removals: int = 10
     max_removal_percent: float = 30
@@ -141,6 +142,7 @@ class Config:
             score_on_openproject_close=_bool(_env("SCORE_ON_OPENPROJECT_CLOSE", "true")),
             comment_on_close=_bool(_env("COMMENT_ON_CLOSE", "true")),
             log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
+            two_way_due_dates=_bool(_env("TWO_WAY_DUE_DATES", "false")),
             max_removals=max_removals,
             max_removal_percent=max_removal_percent,
         )

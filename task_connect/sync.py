@@ -17,6 +17,9 @@ Rules applied on each run, for every enabled target (Habitica, Google Tasks):
 With ``OPENPROJECT_IN_PROGRESS_STATUS``, a work package still in its initial status
 moves to that status once you start its task (see ``_mark_started``).
 
+With ``TWO_WAY_DUE_DATES``, a due date moved in a task app is first copied to the
+work package, and from there to the other apps (see ``_pull_due_date``).
+
 How each target stores the link is described in ``targets.py``.
 
 Safety brake: before anything is written, the run works out which tasks it would
@@ -37,7 +40,7 @@ from dataclasses import dataclass, field
 from .config import Config
 from .http import ApiError, SignInError
 from .openproject import OpenProjectClient, WorkPackage
-from .targets import Target
+from .targets import NO_MARKER, Target
 
 log = logging.getLogger(__name__)
 
@@ -147,6 +150,8 @@ class Syncer:
             done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
             if not done_in and self._in_progress is not None:
                 self._mark_started(wp, usable, active, result)
+            if not done_in and self.cfg.two_way_due_dates:
+                self._pull_due_date(wp, usable, active, result)
             if not done_in:
                 for t in usable:
                     if t.name in self._signed_out:
@@ -280,6 +285,58 @@ class Syncer:
             self.op.add_comment(wp.id, comment)
         except ApiError as e:
             self._error(result, f"work package #{wp.id}: {e}")
+
+    def _pull_due_date(self, wp: WorkPackage, usable: list[Target], active, result: SyncResult) -> None:
+        """Copy a due date moved in a task app to the work package.
+
+        Each task's notes record the due date as of the last sync. A task whose date
+        differs from that record was moved in the app; OpenProject moved it if its date
+        differs. Only an app-side move is copied back: when OpenProject also moved it,
+        or two apps moved it to different dates, OpenProject wins. After this, the normal
+        update brings every task (and its record) in line with the work package.
+        """
+        op_due = (wp.due_date or "")[:10] or None
+        moved: dict[str, str | None] = {}  # target name -> new date
+        op_moved = False
+        for t in usable:
+            task = active[t.name].get(wp.id)
+            if task is None or t.name in self._signed_out:
+                continue
+            synced = t.task_synced_due(task)
+            if synced is NO_MARKER:
+                continue  # first run with the option on, or notes edited: OpenProject wins
+            if op_due != synced:
+                op_moved = True
+            app_due = t.task_due(task)
+            if app_due != synced:
+                moved[t.name] = app_due
+        if not moved:
+            return
+        names = ", ".join(sorted(moved))
+        if op_moved:
+            log.warning("#%d: due date moved in OpenProject and in %s; keeping OpenProject's", wp.id, names)
+            return
+        if len(set(moved.values())) > 1:
+            log.warning("#%d: due date moved to different dates in %s; keeping OpenProject's", wp.id, names)
+            return
+        new_due = next(iter(moved.values()))
+        shown = new_due or "no due date"
+        log.info("Due date moved in %s -> set #%d to %s", names, wp.id, shown)
+        if self.dry_run:
+            wp.due_date = new_due
+            return
+        try:
+            self.op.set_due_date(wp, new_due)
+        except ApiError as e:
+            # The tasks get OpenProject's date back below, so this isn't retried.
+            self._error(result, f"work package #{wp.id}: could not set the due date from {names}, "
+                                f"keeping OpenProject's: {e}")
+            return
+        if self.cfg.comment_on_close:
+            try:
+                self.op.add_comment(wp.id, f"Due date moved to {shown} in {names} (synced by task-connect).")
+            except ApiError as e:
+                log.warning("Could not comment on #%d: %s", wp.id, e)
 
     def _finish_from_target(self, wp, done_in, usable, active, result) -> None:
         """A task was completed in a target: close the work package, then finish the others."""

@@ -251,6 +251,7 @@ ALL_KEYS = [
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
     "OPENPROJECT_IN_PROGRESS_STATUS",
+    "TWO_WAY_DUE_DATES",
 ]
 
 
@@ -330,3 +331,29 @@ def test_in_progress_status_setting(monkeypatch):
     assert Config.from_env().openproject_in_progress_status is None
     set_env(monkeypatch, {**base, "OPENPROJECT_IN_PROGRESS_STATUS": "In progress"})
     assert Config.from_env().openproject_in_progress_status == "In progress"
+
+
+def test_openproject_set_due_date_sends_lock_version_and_keeps_the_new_one():
+    session = FakeSession([
+        FakeResponse(body={"total": 1, "_embedded": {"elements": [wp_json(9)]}}),
+        FakeResponse(body={"id": 9, "lockVersion": 3, "dueDate": "2027-01-05"}),
+        FakeResponse(body={"id": 9, "lockVersion": 4, "dueDate": None}),
+    ])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    [w] = op.list_work_packages()
+    op.set_due_date(w, "2027-01-05")
+    method, url, kwargs = session.calls[1]
+    assert method == "PATCH" and url.endswith("/work_packages/9")
+    assert kwargs["json"] == {"lockVersion": 2, "dueDate": "2027-01-05"}
+    assert (w.due_date, w.lock_version) == ("2027-01-05", 3)
+    op.set_due_date(w, None)  # clearing sends null, with the new lock version
+    assert session.calls[2][2]["json"] == {"lockVersion": 3, "dueDate": None}
+
+
+def test_two_way_due_dates_setting(monkeypatch):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"}
+    set_env(monkeypatch, base)
+    assert Config.from_env().two_way_due_dates is False
+    set_env(monkeypatch, {**base, "TWO_WAY_DUE_DATES": "true"})
+    assert Config.from_env().two_way_due_dates is True
