@@ -303,7 +303,7 @@ class Syncer:
             return
         if self.cfg.comment_on_close:
             try:
-                self.op.add_comment(child.id, f"Completed in {shown} (synced by task-connect).")
+                self.op.add_comment(child.id, f"Completed in {shown} {SYNC_SIGNATURE}")
             except ApiError as e:
                 log.warning("Could not comment on #%d: %s", child.id, e)
         result.closed_in_openproject.append(child.id)
@@ -406,13 +406,13 @@ class Syncer:
             log.info("Task started in %s -> set #%d to %r", names, wp.id, target["name"])
             if self.dry_run:
                 return
-            comment = f"{STARTED_COMMENT}{names} (synced by task-connect)."
+            comment = f"{STARTED_COMMENT}{names} {SYNC_SIGNATURE}"
             try:
                 self.op.set_status(wp, target["_links"]["self"]["href"])
             except ApiError as e:
                 # Still leave the comment: your team sees it, and it isn't tried again.
                 self._error(result, f"work package #{wp.id}: could not set status {target['name']!r}: {e}")
-                comment = f"{STARTED_COMMENT}{names}; status {target['name']!r} could not be set (synced by task-connect)."
+                comment = f"{STARTED_COMMENT}{names}; status {target['name']!r} could not be set {SYNC_SIGNATURE}"
             self.op.add_comment(wp.id, comment)
         except ApiError as e:
             self._error(result, f"work package #{wp.id}: {e}")
@@ -465,7 +465,7 @@ class Syncer:
             return
         if self.cfg.comment_on_close:
             try:
-                self.op.add_comment(wp.id, f"Due date moved to {shown} in {names} (synced by task-connect).")
+                self.op.add_comment(wp.id, f"Due date moved to {shown} in {names} {SYNC_SIGNATURE}")
             except ApiError as e:
                 log.warning("Could not comment on #%d: %s", wp.id, e)
 
@@ -490,7 +490,7 @@ class Syncer:
                 return
             if self.cfg.comment_on_close:
                 try:
-                    self.op.add_comment(wp.id, f"Completed in {names} (synced by task-connect).")
+                    self.op.add_comment(wp.id, f"Completed in {names} {SYNC_SIGNATURE}")
                 except ApiError as e:
                     log.warning("Could not comment on #%d: %s", wp.id, e)
         result.closed_in_openproject.append(wp.id)
