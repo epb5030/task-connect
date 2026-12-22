@@ -40,12 +40,21 @@ jobs:
           # The PR branch itself (not the merge commit), so fixes can be pushed to it.
           ref: ${{ github.event.pull_request.head.ref || '' }}
           fetch-depth: 0
+      # Tools so the reviewer can run the project's tests.
+      - uses: astral-sh/setup-uv@v7
+        if: hashFiles('uv.lock', 'pyproject.toml') != ''
+      - uses: actions/setup-node@v4
+        if: hashFiles('package-lock.json') != ''
+        with:
+          node-version: lts/*
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           use_sticky_comment: true
-          prompt: ${{ github.event_name == 'pull_request' && format('REPO {0}, PR number {1}, base {2}, head {3}. Follow the review instructions below.', github.repository, github.event.pull_request.number, github.event.pull_request.base.ref, github.event.pull_request.head.ref) || '' }}
+          # Creates the PR comment the review summary is written into.
+          track_progress: true
+          prompt: ${{ github.event_name == 'pull_request' && format('REPO {0}, PR number {1}, base {2}, head {3}. Review this PR following your reviewer instructions. Read the diff against the base, fix what you are confident about (commit + push each fix), run the tests, then write the summary into the tracking comment.', github.repository, github.event.pull_request.number, github.event.pull_request.base.ref, github.event.pull_request.head.ref) || '' }}
           claude_args: |
             --model sonnet
             --max-turns 40
