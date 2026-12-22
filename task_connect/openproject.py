@@ -109,6 +109,17 @@ class OpenProjectClient:
             json={"lockVersion": wp.lock_version, "_links": {"status": {"href": status_href}}},
         )
 
+    def set_due_date(self, wp: WorkPackage, due: str | None) -> None:
+        """Set (or, with None, clear) the due date. Updates wp in place on success."""
+        data = self._request(
+            "PATCH",
+            f"/api/v3/work_packages/{wp.id}",
+            json={"lockVersion": wp.lock_version, "dueDate": due},
+        )
+        wp.due_date = due
+        if data and "lockVersion" in data:
+            wp.lock_version = int(data["lockVersion"])
+
     def add_comment(self, wp_id: int, text: str) -> None:
         self._request(
             "POST",

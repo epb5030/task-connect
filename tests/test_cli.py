@@ -193,3 +193,14 @@ def test_watch_clears_a_health_file_left_by_an_earlier_run(monkeypatch, tmp_path
     cli.cmd_watch(config, interval=60, dry_run=False, health_file=str(health))
     assert not health.exists()  # this run failed, so nothing vouches for it
     assert cli.main(["health", "--health-file", str(health)]) == 1
+
+
+def test_build_passes_two_way_due_dates_to_every_target():
+    from dataclasses import replace
+    base = Config(openproject_url="https://op.example", openproject_api_key="k",
+                  habitica_user_id="u", habitica_api_token="t",
+                  google_client_id="c", google_client_secret="s", google_refresh_token="r")
+    _, targets = cli.build(base)
+    assert [t.mark_due for t in targets] == [False, False]
+    _, targets = cli.build(replace(base, two_way_due_dates=True))
+    assert [t.mark_due for t in targets] == [True, True]
