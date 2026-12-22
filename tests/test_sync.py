@@ -65,6 +65,16 @@ class FakeOpenProject:
     def add_comment(self, wp_id, text):
         self.comments.append((wp_id, text))
 
+    fail_due = False
+    due_changes: list = []
+
+    def set_due_date(self, w, due):
+        if self.fail_due:
+            raise ApiError("OpenProject", 422, "Finish date must be after the start date")
+        self.due_changes = [*self.due_changes, (w.id, due, w.lock_version)]
+        w.due_date = due
+        w.lock_version += 1
+
 
 class FakeHabitica:
     def __init__(self, todos=(), completed=()):
@@ -551,3 +561,193 @@ def test_sign_in_failing_mid_run_is_reported_once_and_skips_the_rest(cfg):
     assert len(calls) == 1  # no further Google calls after the first rejection
     assert len(result.errors) == 1 and "Google Tasks was skipped" in result.errors[0]
     assert result.created[HAB] == [5, 6, 7]
+
+
+
+# ------------------------------------------------------- two-way due dates
+from dataclasses import replace  # noqa: E402
+
+from task_connect.targets import habitica_day, synced_due  # noqa: E402
+
+
+def two_way(cfg):
+    return replace(cfg, two_way_due_dates=True)
+
+
+def two_way_run(cfg, op, hab=None, google=None, dry_run=False):
+    targets = []
+    if hab is not None:
+        targets.append(hab_target(hab, cfg))
+    if google is not None:
+        targets.append(GoogleTasksTarget(google))
+    for t in targets:
+        t.mark_due = cfg.two_way_due_dates
+    return Syncer(cfg, op, targets, dry_run=dry_run).run()
+
+
+def synced_pair(cfg, due="2026-12-24", google=False):
+    """A work package and its task(s) after one two-way sync."""
+    w = wp(5, due_date=due)
+    op = FakeOpenProject([w])
+    hab = FakeHabitica()
+    goo = FakeGoogle() if google else None
+    two_way_run(cfg, op, hab, goo)
+    return w, op, hab, goo
+
+
+def test_off_by_default_the_app_date_is_overwritten(cfg):
+    w = wp(5, due_date="2026-12-24")
+    op = FakeOpenProject([w])
+    hab = FakeHabitica()
+    run(cfg, op, hab)
+    task = next(iter(hab.tasks.values()))
+    assert "due" not in task["notes"].split("\n")[0]  # no marker when the option is off
+    task["date"] = "2026-12-30"
+    run(cfg, op, hab)
+    assert op.due_changes == [] and task["date"] == "2026-12-24"
+
+
+def test_first_line_records_the_synced_due_date(cfg):
+    _, _, hab, goo = synced_pair(two_way(cfg), google=True)
+    hab_task = next(iter(hab.tasks.values()))
+    goo_task = next(iter(goo.tasks_by_id.values()))
+    assert hab_task["notes"].startswith("OpenProject #5 · Demo · due 2026-12-24\n")
+    assert synced_due(goo_task["notes"]) == "2026-12-24"
+    assert GoogleTasksTarget.linked_id(goo_task) == 5  # the link still parses
+
+
+def test_date_moved_in_habitica_updates_work_package_and_google(cfg):
+    c = two_way(cfg)
+    w, op, hab, goo = synced_pair(c, google=True)
+    hab_task = next(iter(hab.tasks.values()))
+    hab_task["date"] = "2026-12-29T23:00:00.000Z"  # picked 30 Dec in the app, UTC+1
+    result = two_way_run(c, op, hab, goo)
+    assert op.due_changes == [(5, "2026-12-30", 3)]
+    assert op.comments == [(5, "Due date moved to 2026-12-30 in Habitica (synced by task-connect).")]
+    goo_task = next(iter(goo.tasks_by_id.values()))
+    assert goo_task["due"].startswith("2026-12-30")
+    assert synced_due(goo_task["notes"]) == synced_due(hab_task["notes"]) == "2026-12-30"
+    assert not result.errors
+    # Next run: everything agrees, nothing to do.
+    op.due_changes, op.comments = [], []
+    result = two_way_run(c, op, hab, goo)
+    assert op.due_changes == [] and not result.updated[HAB] and not result.updated[GOO]
+
+
+def test_date_moved_in_google_updates_work_package_and_habitica(cfg):
+    c = two_way(cfg)
+    w, op, hab, goo = synced_pair(c, google=True)
+    next(iter(goo.tasks_by_id.values()))["due"] = "2027-01-05T00:00:00.000Z"
+    two_way_run(c, op, hab, goo)
+    assert w.due_date == "2027-01-05"
+    assert next(iter(hab.tasks.values()))["date"] == "2027-01-05"
+
+
+def test_due_date_cleared_in_the_app_clears_it_in_openproject(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    next(iter(hab.tasks.values()))["date"] = None
+    two_way_run(c, op, hab)
+    assert op.due_changes == [(5, None, 3)] and w.due_date is None
+    assert "· no due date" in next(iter(hab.tasks.values()))["notes"].split("\n")[0]
+
+
+def test_due_date_added_in_the_app(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c, due=None)
+    next(iter(hab.tasks.values()))["date"] = "2027-02-01"
+    two_way_run(c, op, hab)
+    assert w.due_date == "2027-02-01"
+
+
+def test_date_moved_in_openproject_still_updates_the_tasks(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    w.due_date = "2027-03-01"
+    two_way_run(c, op, hab)
+    assert op.due_changes == []
+    task = next(iter(hab.tasks.values()))
+    assert task["date"] == "2027-03-01" and synced_due(task["notes"]) == "2027-03-01"
+
+
+def test_moved_on_both_sides_openproject_wins(cfg, caplog):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    w.due_date = "2027-03-01"
+    next(iter(hab.tasks.values()))["date"] = "2027-04-01"
+    two_way_run(c, op, hab)
+    assert op.due_changes == []
+    assert next(iter(hab.tasks.values()))["date"] == "2027-03-01"
+    assert "keeping OpenProject's" in caplog.text
+
+
+def test_moved_to_different_dates_in_two_apps_openproject_wins(cfg, caplog):
+    c = two_way(cfg)
+    w, op, hab, goo = synced_pair(c, google=True)
+    next(iter(hab.tasks.values()))["date"] = "2027-04-01"
+    next(iter(goo.tasks_by_id.values()))["due"] = "2027-05-01T00:00:00.000Z"
+    two_way_run(c, op, hab, goo)
+    assert op.due_changes == [] and w.due_date == "2026-12-24"
+    assert "different dates" in caplog.text
+
+
+def test_moved_to_the_same_date_in_both_apps(cfg):
+    c = two_way(cfg)
+    w, op, hab, goo = synced_pair(c, google=True)
+    next(iter(hab.tasks.values()))["date"] = "2027-04-01"
+    next(iter(goo.tasks_by_id.values()))["due"] = "2027-04-01T00:00:00.000Z"
+    two_way_run(c, op, hab, goo)
+    assert op.due_changes == [(5, "2027-04-01", 3)]
+    assert op.comments[0][1].startswith("Due date moved to 2027-04-01 in Google Tasks, Habitica")
+
+
+def test_rejected_due_date_is_reported_once_and_does_not_loop(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    op.fail_due = True
+    task = next(iter(hab.tasks.values()))
+    task["date"] = "2027-04-01"
+    result = two_way_run(c, op, hab)
+    assert len(result.errors) == 1 and "keeping OpenProject's" in result.errors[0]
+    assert task["date"] == "2026-12-24"  # OpenProject's date is put back
+    result = two_way_run(c, op, hab)  # next run: nothing to retry
+    assert not result.errors and not result.updated[HAB]
+
+
+def test_tasks_without_the_marker_are_never_sent_back(cfg):
+    # Created before the option was turned on (or the notes were edited).
+    w = wp(5, due_date="2026-12-24")
+    op = FakeOpenProject([w])
+    hab = FakeHabitica(todos=[{"id": "a", "alias": "op-5", "text": "Task", "priority": 1,
+                               "notes": "OpenProject #5 · Demo\n", "date": "2027-01-01"}])
+    two_way_run(two_way(cfg), op, hab)
+    assert op.due_changes == []
+    assert hab.tasks["a"]["date"] == "2026-12-24"
+    assert synced_due(hab.tasks["a"]["notes"]) == "2026-12-24"  # marker added for next time
+
+
+def test_dry_run_changes_nothing(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    next(iter(hab.tasks.values()))["date"] = "2027-04-01"
+    hab.updated.clear()
+    two_way_run(c, FakeOpenProject([wp(5, due_date="2026-12-24")]), hab, dry_run=True)
+    assert op.due_changes == [] and hab.updated == []
+
+
+def test_completed_task_closes_without_touching_the_date(cfg):
+    c = two_way(cfg)
+    w, op, hab, _ = synced_pair(c)
+    task = next(iter(hab.tasks.values()))
+    task["date"], task["completed"] = "2027-04-01", True
+    two_way_run(c, op, hab)
+    assert op.due_changes == [] and op.status_changes
+
+
+def test_habitica_day_rounds_to_the_nearest_utc_midnight():
+    assert habitica_day(None) is None
+    assert habitica_day("2026-12-30") == "2026-12-30"
+    assert habitica_day("2026-12-30T00:00:00.000Z") == "2026-12-30"   # written by this tool
+    assert habitica_day("2026-12-29T23:00:00.000Z") == "2026-12-30"   # picked in Berlin
+    assert habitica_day("2026-12-30T05:00:00.000Z") == "2026-12-30"   # picked in New York
+    assert habitica_day("2026-12-29T13:00:00.000Z") == "2026-12-30"   # picked in Auckland (UTC+11)

@@ -40,6 +40,8 @@ def build(config: Config) -> tuple[OpenProjectClient, list[Target]]:
             config.google_client_id, config.google_client_secret, config.google_refresh_token
         )
         targets.append(GoogleTasksTarget(google, list_title=config.google_tasklist))
+    for t in targets:
+        t.mark_due = config.two_way_due_dates
     return op, targets
 
 

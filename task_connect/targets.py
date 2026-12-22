@@ -18,6 +18,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from .google_tasks import GoogleTasksClient
 from .habitica import HabiticaClient
@@ -39,10 +40,19 @@ class TaskFields:
     priority: str | None
 
 
-def task_fields(wp: WorkPackage) -> TaskFields:
+# With TWO_WAY_DUE_DATES the first notes line also records the due date as of the
+# last sync ("· due 2026-12-30" or "· no due date"), so the next run can tell which
+# side moved it. Without the marker the task app's date is never sent back.
+_DUE_MARKER_RE = re.compile(r" · (?:due (\d{4}-\d{2}-\d{2})|(no due date))\s*$")
+NO_MARKER = object()  # synced_due() result when the task has no marker
+
+
+def task_fields(wp: WorkPackage, mark_due: bool = False) -> TaskFields:
     header = f"OpenProject #{wp.id}"
     if wp.project:
         header += f" · {wp.project}"
+    if mark_due:
+        header += f" · due {wp.due_date[:10]}" if wp.due_date else " · no due date"
     notes = f"{header}\n{wp.url}"
     description = wp.description.strip()
     if description:
@@ -52,10 +62,29 @@ def task_fields(wp: WorkPackage) -> TaskFields:
     return TaskFields(title=wp.subject, notes=notes, due=wp.due_date, priority=wp.priority)
 
 
+def synced_due(notes: str | None):
+    """The due date recorded at the last sync: a date string, None (no date), or NO_MARKER."""
+    first_line = (notes or "").split("\n", 1)[0]
+    m = _DUE_MARKER_RE.search(first_line)
+    if not m:
+        return NO_MARKER
+    return m.group(1)  # None when it says "no due date"
+
+
 class Target:
     """Interface the sync engine uses. Tasks are plain dicts from each app's API."""
 
     name: str = ""
+    # Record the synced due date in the notes (TWO_WAY_DUE_DATES); set by the caller.
+    mark_due: bool = False
+
+    def task_due(self, task: dict) -> str | None:
+        """The task's due date as YYYY-MM-DD, or None."""
+        raise NotImplementedError
+
+    def task_synced_due(self, task: dict):
+        """See synced_due()."""
+        return synced_due(task.get("notes"))
 
     def linked_tasks(self) -> tuple[dict[int, dict], dict[int, dict]]:
         """Linked tasks by work package id: (open tasks, completed tasks)."""
@@ -127,8 +156,11 @@ class HabiticaTarget(Target):
                 completed[wp_id] = task
         return active, completed
 
+    def task_due(self, task):
+        return habitica_day(task.get("date"))
+
     def fields(self, wp: WorkPackage) -> dict:
-        f = task_fields(wp)
+        f = task_fields(wp, self.mark_due)
         return {
             "text": f.title,
             "notes": f.notes,
@@ -162,7 +194,7 @@ class HabiticaTarget(Target):
         for key, value in wanted.items():
             current = task.get(key)
             if key == "date":
-                current, value = (current or "")[:10] or None, (value or "")[:10] or None
+                current, value = habitica_day(current), (value or "")[:10] or None
             elif key == "priority":
                 current = float(current) if current is not None else None
                 value = float(value)
@@ -198,6 +230,27 @@ class HabiticaTarget(Target):
         if not show_names:
             return "Habitica: signed in"
         return f"Habitica: signed in as {(user.get('profile') or {}).get('name') or '?'}"
+
+
+def habitica_day(value: str | None) -> str | None:
+    """Habitica's due date as YYYY-MM-DD.
+
+    Habitica stores a timestamp. A date picked in the Habitica app is midnight in your
+    time zone, written in UTC (e.g. 30 Dec in Berlin is 2026-12-29T23:00:00Z), so round
+    to the nearest UTC midnight. That is right for UTC-11 to UTC+11, and leaves the
+    plain dates this tool writes (midnight UTC) unchanged."""
+    if not value:
+        return None
+    if len(value) <= 10:
+        return value
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value[:10]
+    day = stamp.date()
+    if stamp.hour >= 12:
+        day += timedelta(days=1)
+    return day.isoformat()
 
 
 # ------------------------------------------------------------ Google Tasks
@@ -245,8 +298,11 @@ class GoogleTasksTarget(Target):
                 active[wp_id] = task
         return active, {k: v for k, v in completed.items() if k not in active}
 
+    def task_due(self, task):
+        return (task.get("due") or "")[:10] or None
+
     def fields(self, wp: WorkPackage) -> dict:
-        f = task_fields(wp)
+        f = task_fields(wp, self.mark_due)
         # Google keeps only the date of `due`; it must still be sent as RFC 3339.
         return {
             "title": f.title,

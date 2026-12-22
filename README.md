@@ -27,7 +27,7 @@ it left off.
 
 OpenProject is the source of truth for the task details. If you rename a linked task, the
 next sync puts back the OpenProject title. Completing it is the only change that flows back
-to OpenProject.
+to OpenProject, unless you turn on [two-way due dates](#two-way-due-dates).
 
 ## Setup
 
@@ -143,6 +143,7 @@ The workflow reads its settings from one 1Password item through a
    | `GOOGLE_TASKLIST` | `variables` | Google task list name; default `OpenProject` |
    | `MAX_REMOVALS` | `variables` | Safety brake limit; default `10` |
    | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
+   | `TWO_WAY_DUE_DATES` | `variables` | `true`/`false`; default `false` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -263,7 +264,8 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `OPENPROJECT_FILTERS` | assigned to me, open | OpenProject API filter JSON choosing what to sync |
 | `PRIORITY_MAP` | Low→0.1, Normal→1, High→1.5, Immediate→2 | Priority → Habitica difficulty |
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
-| `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed from a task app |
+| `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed, or its due date moved, from a task app |
+| `TWO_WAY_DUE_DATES` | `false` | Copy a due date moved in a task app to the work package (see *Two-way due dates*) |
 | `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log, and names in `check` |
 | `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
 | `MAX_REMOVAL_PERCENT` | `30` | Safety brake: most share of linked work packages one run may remove (from 3 removals on) |
@@ -287,6 +289,31 @@ signed in: each project is listed with its `id` and `name`.
 A filter replaces the default one completely, so keep the `assignee` and `status` parts unless
 you mean to drop them. In the GitHub Action, put the JSON (without `OPENPROJECT_FILTERS=`) in a
 repository variable named `OPENPROJECT_FILTERS`.
+
+### Two-way due dates
+
+By default OpenProject's due date always wins: move the date in Habitica or Google Tasks,
+and the next sync puts it back. With `TWO_WAY_DUE_DATES=true`, a date you move (or add, or
+clear) in a task app is copied to the work package instead, and from there to your other
+app in the same run. Titles and descriptions still come only from OpenProject.
+
+To tell which side moved the date, the first line of each task's notes also records the
+date of the last sync: `OpenProject #123 · Website · due 2026-12-30` (or `· no due date`).
+Leave that line as it is.
+
+- **Moved only in the task app:** the work package gets the new date, and a comment such as
+  "Due date moved to 2026-12-30 in Habitica" (unless `COMMENT_ON_CLOSE=false`).
+- **Moved only in OpenProject:** the tasks are updated, as without the option.
+- **Moved in OpenProject and in an app, or to different dates in two apps:** OpenProject
+  wins, and the log says so.
+- **OpenProject refuses the date** (for example, it is before the start date, or you may
+  not edit the work package): the run reports an error, the tasks get OpenProject's date
+  back, and it is not retried.
+- **Tasks without the date in their first line** (created before you turned this on, or
+  with that line edited): OpenProject wins once, and the line is added for next time.
+
+Habitica stores a due date as a time. A date picked in the Habitica app is read as the day
+it shows in time zones from UTC−11 to UTC+11.
 
 ## When a sign-in stops working
 
