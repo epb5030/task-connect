@@ -61,7 +61,9 @@ jobs:
         run: |
           model=sonnet; turns=60; size=small
           if [ -n "$PR" ]; then
-            read -r lines files < <(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json additions,deletions,changedFiles --jq '"\(.additions + .deletions) \(.changedFiles)"')
+            # If the GitHub API call fails, fall back to a normal-size review instead of failing.
+            read -r lines files < <(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json additions,deletions,changedFiles --jq '"\(.additions + .deletions) \(.changedFiles)"' || true) || true
+            lines=${lines:-0}; files=${files:-0}
             if [ "$lines" -gt 1000 ] || [ "$files" -gt 20 ]; then model=opus; turns=200; size=large; fi
             echo "PR #$PR: $lines changed lines in $files files: $size review with $model"
           fi
