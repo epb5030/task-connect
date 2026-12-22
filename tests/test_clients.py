@@ -251,7 +251,7 @@ ALL_KEYS = [
     "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "GOOGLE_TASKLIST",
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
     "OPENPROJECT_IN_PROGRESS_STATUS",
-    "TWO_WAY_DUE_DATES",
+    "TWO_WAY_DUE_DATES", "SYNC_CHILDREN",
 ]
 
 
@@ -357,3 +357,57 @@ def test_two_way_due_dates_setting(monkeypatch):
     assert Config.from_env().two_way_due_dates is False
     set_env(monkeypatch, {**base, "TWO_WAY_DUE_DATES": "true"})
     assert Config.from_env().two_way_due_dates is True
+
+
+
+def test_openproject_children_of_reads_all_statuses_and_the_parent():
+    child = wp_json(51)
+    child["_links"]["parent"] = {"href": "/api/v3/work_packages/5", "title": "Release"}
+    session = FakeSession([FakeResponse(body={"total": 1, "_embedded": {"elements": [child]}})])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    [c] = op.children_of([5, 6])
+    assert (c.id, c.parent_id) == (51, 5)
+    _, url, kwargs = session.calls[0]
+    assert url == "https://op.example/api/v3/work_packages"  # any project
+    assert json.loads(kwargs["params"]["filters"]) == [
+        {"parent": {"operator": "=", "values": ["5", "6"]}},
+        {"status": {"operator": "*", "values": []}},
+    ]
+    assert OpenProjectClient("https://op", "k", session=FakeSession([]))._parse(wp_json(1)).parent_id is None
+
+
+def test_habitica_checklist_requests():
+    ok = FakeResponse(body={"success": True, "data": {"id": "t1"}})
+    session = FakeSession([ok, ok, ok, ok])
+    hab = HabiticaClient("u", "t", session=session)
+    hab.add_checklist_item("t1", "Step [#51]")
+    hab.update_checklist_item("t1", "i1", "Step")
+    hab.score_checklist_item("t1", "i1")
+    hab.delete_checklist_item("t1", "i1")
+    base = "https://habitica.com/api/v3/tasks/t1/checklist"
+    assert [(m, u, k.get("json")) for m, u, k in session.calls] == [
+        ("POST", base, {"text": "Step [#51]"}),
+        ("PUT", f"{base}/i1", {"text": "Step"}),
+        ("POST", f"{base}/i1/score", None),
+        ("DELETE", f"{base}/i1", None),
+    ]
+
+
+def test_google_subtask_is_inserted_with_the_parent_parameter():
+    session = FakeSession([TOKEN, FakeResponse(body={"id": "s1"}), FakeResponse(body={"id": "t2"})])
+    g = GoogleTasksClient("cid", "csecret", "rtok", session=session)
+    g.insert_task("L1", parent="t1", title="Step")
+    g.insert_task("L1", title="Top")
+    _, url, kwargs = session.calls[1]
+    assert url == "https://tasks.googleapis.com/tasks/v1/lists/L1/tasks"
+    assert kwargs["params"] == {"parent": "t1"} and kwargs["json"] == {"title": "Step"}
+    assert session.calls[2][2]["params"] is None
+
+
+def test_sync_children_setting(monkeypatch):
+    base = {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+            "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t"}
+    set_env(monkeypatch, base)
+    assert Config.from_env().sync_children is False
+    set_env(monkeypatch, {**base, "SYNC_CHILDREN": "true"})
+    assert Config.from_env().sync_children is True

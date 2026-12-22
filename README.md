@@ -28,7 +28,8 @@ it left off.
 OpenProject is the source of truth for the task details. If you rename a linked task, the
 next sync puts back the OpenProject title. Completing it is the main change that flows back
 to OpenProject. Starting it can too (see [Started tasks](#started-tasks)), and so can its
-due date if you turn on [two-way due dates](#two-way-due-dates).
+due date if you turn on [two-way due dates](#two-way-due-dates), and its steps if you turn
+on [child work packages as steps](#child-work-packages-as-steps).
 
 ## Setup
 
@@ -146,6 +147,7 @@ The workflow reads its settings from one 1Password item through a
    | `MAX_REMOVALS` | `variables` | Safety brake limit; default `10` |
    | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
    | `TWO_WAY_DUE_DATES` | `variables` | `true`/`false`; default `false` |
+   | `SYNC_CHILDREN` | `variables` | `true`/`false`; default `false` |
 
 Your OpenProject instance must be reachable from the runner: either on the public internet,
 or on your Tailscale network. For Tailscale, create an OAuth client (*Settings → OAuth
@@ -269,6 +271,7 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed, or its due date moved, from a task app |
 | `TWO_WAY_DUE_DATES` | `false` | Copy a due date moved in a task app to the work package (see *Two-way due dates*) |
+| `SYNC_CHILDREN` | `false` | Show child work packages as steps of their parent's task (see *Child work packages as steps*) |
 | `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log, and names in `check` |
 | `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
 | `MAX_REMOVAL_PERCENT` | `30` | Safety brake: most share of linked work packages one run may remove (from 3 removals on) |
@@ -339,6 +342,41 @@ Leave that line as it is.
 
 Habitica stores a due date as a time. A date picked in the Habitica app is read as the day
 it shows in time zones from UTC−11 to UTC+11.
+
+### Child work packages as steps
+
+With `SYNC_CHILDREN=true`, the children of a work package (its subtasks in OpenProject)
+become the steps of its task:
+
+- **Habitica:** checklist items on the To-Do, such as `Write tests [#124]`. The `[#124]`
+  links the item to its child work package; leave it in.
+- **Google Tasks:** subtasks, linked by the first line of their notes, `OpenProject #124`.
+
+What happens:
+
+- **Tick a step** in either app: the child work package is set to `OPENPROJECT_DONE_STATUS`
+  (with a "Completed in Habitica" comment, unless `COMMENT_ON_CLOSE=false`), and the step is
+  ticked in your other app in the same run.
+- **Close the child** in OpenProject: its step is ticked.
+- **Add, rename or remove a child** in OpenProject: the steps follow. Only open children are
+  added; a child that is already closed doesn't get a step.
+- **A finished step is unlinked:** the `[#124]` is dropped (Habitica) or the notes line
+  becomes `[done] OpenProject #124` (Google). If the child is reopened later, it gets a new
+  step.
+- **Steps you add yourself** (without the marker) are never touched.
+- **A child that is also on your own list** (assigned to you and matching the filter) is
+  shown only as a step, not as a task of its own. If it already had its own task, that task
+  is deleted; the safety brake doesn't count these.
+- **One level only:** the children of a step are ignored, unless they are on your own list,
+  where they get a task of their own.
+- Children are shown whoever they are assigned to, and from any project.
+
+Reading the children costs one extra OpenProject request per run (per 50 work packages). If
+that request fails, the run reports it and leaves all steps as they are.
+
+With [Started tasks](#started-tasks) on, a ticked step also counts as starting the task.
+In Habitica you earn nothing for ticking a checklist item on its own; ticked items only add
+to the reward when you complete the To-Do.
 
 ## When a sign-in stops working
 

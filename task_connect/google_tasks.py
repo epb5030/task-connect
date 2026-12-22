@@ -123,8 +123,10 @@ class GoogleTasksClient:
             if not token:
                 return tasks
 
-    def insert_task(self, list_id: str, **fields) -> dict:
-        return self._request("POST", f"/lists/{list_id}/tasks", json=fields)
+    def insert_task(self, list_id: str, parent: str | None = None, **fields) -> dict:
+        """Create a task; with parent, as a subtask of that task."""
+        params = {"parent": parent} if parent else None
+        return self._request("POST", f"/lists/{list_id}/tasks", params=params, json=fields)
 
     def patch_task(self, list_id: str, task_id: str, **fields) -> dict:
         return self._request("PATCH", f"/lists/{list_id}/tasks/{task_id}", json=fields)

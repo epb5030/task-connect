@@ -62,6 +62,7 @@ class Config:
     comment_on_close: bool = True
     log_task_titles: bool = True
     two_way_due_dates: bool = False
+    sync_children: bool = False  # child work packages as steps (see sync.py)
     # Safety brake (see sync.py)
     max_removals: int = 10
     max_removal_percent: float = 30
@@ -143,6 +144,7 @@ class Config:
             comment_on_close=_bool(_env("COMMENT_ON_CLOSE", "true")),
             log_task_titles=_bool(_env("LOG_TASK_TITLES", "true")),
             two_way_due_dates=_bool(_env("TWO_WAY_DUE_DATES", "false")),
+            sync_children=_bool(_env("SYNC_CHILDREN", "false")),
             max_removals=max_removals,
             max_removal_percent=max_removal_percent,
         )

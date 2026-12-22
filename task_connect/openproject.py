@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
 
@@ -22,6 +22,9 @@ class WorkPackage:
     status_name: str | None
     lock_version: int
     url: str
+    parent_id: int | None = None
+    # Child work packages shown as steps (SYNC_CHILDREN); filled in by the sync.
+    children: list["WorkPackage"] = field(default_factory=list)
 
 
 DEFAULT_FILTERS = [
@@ -98,6 +101,17 @@ class OpenProjectClient:
                 return results
             page += 1
 
+    def children_of(self, parent_ids: list[int]) -> list[WorkPackage]:
+        """The direct children of these work packages, open and closed, in any project."""
+        found: list[WorkPackage] = []
+        for i in range(0, len(parent_ids), 50):  # keep the URL short
+            ids = [str(p) for p in parent_ids[i:i + 50]]
+            found.extend(self.list_work_packages(filters=[
+                {"parent": {"operator": "=", "values": ids}},
+                {"status": {"operator": "*", "values": []}},  # closed ones too
+            ]))
+        return found
+
     def get_work_package(self, wp_id: int) -> WorkPackage | None:
         data = self._request("GET", f"/api/v3/work_packages/{wp_id}")
         return self._parse(data) if data else None
@@ -150,4 +164,10 @@ class OpenProjectClient:
             status_name=(links.get("status") or {}).get("title"),
             lock_version=int(data.get("lockVersion", 0)),
             url=f"{self.base_url}/work_packages/{data['id']}",
+            parent_id=_id_from_href((links.get("parent") or {}).get("href")),
         )
+
+
+def _id_from_href(href: str | None) -> int | None:
+    tail = (href or "").rstrip("/").rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else None
