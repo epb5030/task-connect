@@ -100,6 +100,8 @@ If the sign-in stops working, see [When a sign-in stops working](#when-a-sign-in
 Pick one:
 
 - **Keep it running:** `task-connect watch --interval 300` (syncs every 5 minutes).
+  Ctrl+C or SIGTERM lets the sync in progress finish, then stops; press Ctrl+C again to stop at once.
+- **Docker** on your own server: see [Run with Docker](#run-with-docker).
 - **cron** (Linux/macOS), every 10 minutes:
   `*/10 * * * * cd /path/to/task-connect && task-connect sync >> sync.log 2>&1`
 - **GitHub Actions** (no computer needed): `.github/workflows/sync.yml` runs every 15
@@ -178,6 +180,67 @@ vault and item, and run:
 ```bash
 op run --env-file .env.op -- task-connect sync --dry-run
 ```
+
+### Run with Docker
+
+Running task-connect on your own server, for example next to a self-hosted OpenProject,
+needs no Tailscale, syncs more often than the GitHub Action, and keeps its logs off the
+public internet (so task titles are logged; `LOG_TASK_TITLES` defaults to `true`).
+
+The image is published to GitHub Container Registry for `linux/amd64` and `linux/arm64`
+(so a Raspberry Pi works too):
+
+| Image | Contents |
+|---|---|
+| `ghcr.io/epb5030/task-connect:latest` | task-connect; settings from environment variables |
+| `ghcr.io/epb5030/task-connect:op` | the same plus the 1Password CLI; settings from 1Password |
+
+Version tags such as `1.2.3` and `1.2.3-op` are published for each release. The images hold
+code only: no settings or secrets are built in. They run as a non-root user.
+
+**With a `.env` file:**
+
+```bash
+cp .env.example .env          # fill in your settings
+docker run --rm --env-file .env ghcr.io/epb5030/task-connect check
+docker compose up -d          # runs `watch` every 5 minutes, restarts with the server
+docker compose logs -f
+```
+
+**With 1Password** (the service account token is then the only secret on the server):
+
+```bash
+cp .env.op.example .env.op    # fill in <vault> and <item>; delete lines for fields you don't have
+export OP_SERVICE_ACCOUNT_TOKEN=ops_...
+docker run --rm --env-file .env.op -e OP_SERVICE_ACCOUNT_TOKEN ghcr.io/epb5030/task-connect:op check
+docker compose -f docker-compose.op.yml up -d
+```
+
+Docker reads these env files itself: write each value on one line, without quotes
+(Docker would keep the quotes as part of the value).
+
+`.env.op` holds only `op://` references. `op run` inside the container resolves them when it
+starts, so no setting is written to disk.
+
+Other commands work the same way: append them to `docker run … <image>`, for example
+`sync --dry-run`, or set `command:` in the compose file (default `watch --interval 300`).
+Sign in to Google with `task-connect google-auth` on a computer with a browser, not in the
+container.
+
+- **Stopping:** `docker stop` lets the sync in progress finish, then exits. The compose
+  files allow 60 seconds for that.
+- **Health check:** the container reports *unhealthy* when no sync has finished without
+  errors for three intervals (for example, an expired Google sign-in or OpenProject down).
+  `docker ps` shows the status; `docker exec <container> task-connect health` explains it.
+  A run with errors counts as failed, including one task that keeps failing, or a tripped
+  [safety brake](#safety-brake).
+- **Data:** the compose files mount a volume at `/data`, reserved for a future sync
+  database. task-connect keeps no state there yet.
+- **Build it yourself:** `docker build -t task-connect .`, or
+  `docker build --target op -t task-connect:op .` for the 1Password variant.
+
+The GitHub Action keeps working as before; you can use either, but running both at once
+means two syncs racing each other, so pick one.
 
 ## Settings
 

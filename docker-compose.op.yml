@@ -1,0 +1,31 @@
+# Run task-connect on your own server with settings from 1Password:
+#
+#   cp .env.op.example .env.op                 # fill in <vault> and <item>
+#   export OP_SERVICE_ACCOUNT_TOKEN=ops_...    # the only secret on the server
+#   docker compose -f docker-compose.op.yml up -d
+#
+# .env.op only holds op:// references; `op run` inside the container resolves them
+# at start-up, so no setting is written to disk.
+services:
+  task-connect:
+    image: ghcr.io/epb5030/task-connect:op
+    # build: { context: ., target: op }
+    command: ["watch", "--interval", "300"]
+    env_file: .env.op
+    environment:
+      OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN:?set OP_SERVICE_ACCOUNT_TOKEN}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    volumes:
+      - task-connect-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /home/taskconnect/.config   # the 1Password CLI keeps its session here
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  task-connect-data:

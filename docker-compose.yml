@@ -1,0 +1,28 @@
+# Run task-connect on your own server:
+#
+#   cp .env.example .env      # fill in your settings
+#   docker compose up -d
+#   docker compose logs -f
+#
+# For 1Password instead of a plain .env, use docker-compose.op.yml.
+services:
+  task-connect:
+    image: ghcr.io/epb5030/task-connect:latest
+    # build: .                # or build the image yourself from this folder
+    command: ["watch", "--interval", "300"]
+    env_file: .env
+    restart: unless-stopped
+    init: true
+    # `docker stop` lets the sync in progress finish; Habitica's rate limit can make one take a while.
+    stop_grace_period: 60s
+    volumes:
+      - task-connect-data:/data   # reserved for the sync database (issue #4)
+    read_only: true
+    tmpfs:
+      - /tmp                      # health file
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  task-connect-data:

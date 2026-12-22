@@ -1,9 +1,12 @@
-"""Command line entry point: ``task-connect sync|watch|check``."""
+"""Command line entry point: ``task-connect sync|watch|check|health``."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
+import signal
 import sys
 import time
 
@@ -83,19 +86,78 @@ def cmd_sync(config: Config, dry_run: bool, allow_mass_removal: bool = False) ->
     return 1 if result.errors else 0
 
 
-def cmd_watch(config: Config, interval: int, dry_run: bool) -> int:
-    log.info("Syncing every %ds (Ctrl+C to stop)", interval)
-    while True:
-        try:
-            cmd_sync(config, dry_run)
-        except SafetyBrakeError as e:
-            # No override in watch mode: fix the settings, or run `sync --allow-mass-removal` once.
-            log.error("%s", e)
-        except ApiError as e:
-            log.error("Sync failed: %s", e)
-        except Exception:  # keep the watcher alive on unexpected errors
-            log.exception("Sync failed")
-        time.sleep(interval)
+def write_health(path: str, interval: int) -> None:
+    """Record a successful sync, for `task-connect health` (the Docker health check)."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"last_success": time.time(), "interval": interval}, f)
+    os.replace(tmp, path)  # atomic, so `health` never reads half a file
+
+
+def cmd_health(path: str | None) -> int:
+    """Exit 0 if `watch` recorded a successful sync recently, else 1."""
+    if not path:
+        print("No health file set (TASK_CONNECT_HEALTH_FILE or --health-file)", file=sys.stderr)
+        return 1
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        last, interval = float(data["last_success"]), int(data["interval"])
+    except FileNotFoundError:
+        print("No successful sync yet")
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"Unreadable health file: {e}")
+        return 1
+    age = time.time() - last
+    # Unhealthy once about three syncs in a row have failed (or stopped happening).
+    limit = 3 * interval + 120
+    if age > limit:
+        print(f"Last successful sync {age:.0f}s ago (limit {limit}s)")
+        return 1
+    print(f"Last successful sync {age:.0f}s ago")
+    return 0
+
+
+def cmd_watch(config: Config, interval: int, dry_run: bool, health_file: str | None = None) -> int:
+    # SIGTERM (`docker stop`) or Ctrl+C: finish the sync in progress, then exit,
+    # so nothing is left half-written. A second signal stops at once.
+    stopping = False
+
+    def on_signal(signum, frame):
+        nonlocal stopping
+        if stopping:
+            raise KeyboardInterrupt
+        stopping = True
+        log.info("%s received: stopping after the current sync", signal.Signals(signum).name)
+
+    previous = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+    log.info("Syncing every %ds (Ctrl+C or SIGTERM to stop)", interval)
+    try:
+        while not stopping:
+            ok = False
+            try:
+                ok = cmd_sync(config, dry_run) == 0
+            except SafetyBrakeError as e:
+                # No override in watch mode: fix the settings, or run `sync --allow-mass-removal` once.
+                log.error("%s", e)
+            except ApiError as e:
+                log.error("Sync failed: %s", e)
+            except Exception:  # keep the watcher alive on unexpected errors
+                log.exception("Sync failed")
+            if ok and health_file:
+                try:
+                    write_health(health_file, interval)
+                except OSError as e:
+                    log.warning("Could not write the health file %s: %s", health_file, e)
+            deadline = time.monotonic() + interval
+            while not stopping and (left := deadline - time.monotonic()) > 0:
+                time.sleep(min(left, 1.0))
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+    log.info("Stopped")
+    return 0
 
 
 def cmd_google_auth() -> int:
@@ -143,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
     p_watch = sub.add_parser("watch", help="sync repeatedly")
     p_watch.add_argument("--interval", type=int, default=300, help="seconds between syncs (default 300)")
     p_watch.add_argument("--dry-run", action="store_true")
+    health_help = "file recording the last successful sync (default: $TASK_CONNECT_HEALTH_FILE)"
+    p_watch.add_argument("--health-file", default=os.environ.get("TASK_CONNECT_HEALTH_FILE"), help=health_help)
+    p_health = sub.add_parser(
+        "health", help="exit 0 if `watch` synced successfully in the last three intervals (Docker health check)"
+    )
+    p_health.add_argument("--health-file", default=os.environ.get("TASK_CONNECT_HEALTH_FILE"), help=health_help)
 
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -150,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
+    if args.command == "health":
+        return cmd_health(args.health_file)
     load_dotenv(args.env_file)
     if args.command == "google-auth":
         return cmd_google_auth()
@@ -165,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "sync":
             return cmd_sync(config, args.dry_run, args.allow_mass_removal)
         if args.command == "watch":
-            return cmd_watch(config, max(args.interval, 60), args.dry_run)
+            return cmd_watch(config, max(args.interval, 60), args.dry_run, args.health_file)
     except SafetyBrakeError as e:
         log.error("%s", e)
         return 3
