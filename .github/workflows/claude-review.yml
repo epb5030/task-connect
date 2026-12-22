@@ -46,7 +46,7 @@ jobs:
       # Tools so the reviewer can run the project's tests.
       - uses: astral-sh/setup-uv@v7
         if: hashFiles('uv.lock', 'pyproject.toml') != ''
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: hashFiles('package-lock.json') != ''
         with:
           node-version: lts/*
