@@ -148,6 +148,7 @@ The workflow reads its settings from one 1Password item through a
    | `MAX_REMOVAL_PERCENT` | `variables` | Safety brake limit; default `30` |
    | `TWO_WAY_DUE_DATES` | `variables` | `true`/`false`; default `false` |
    | `SYNC_CHILDREN` | `variables` | `true`/`false`; default `false` |
+   | `SYNC_COMMENTS` | `variables` | `off`, `latest` or `count`; default `off` |
    | `OVERDUE_DIFFICULTY` | `variables` | e.g. `hard` or `+1`; default off |
    | `TZ` | `variables` | e.g. `Europe/Berlin`; default `UTC` |
 
@@ -275,6 +276,7 @@ value, or one starting with `LEAVE_`, counts as not set.
 | `SCORE_ON_OPENPROJECT_CLOSE` | `true` | `false` deletes the To-Do instead of checking it off |
 | `COMMENT_ON_CLOSE` | `true` | Comment on the work package when it is closed, or its due date moved, from a task app |
 | `TWO_WAY_DUE_DATES` | `false` | Copy a due date moved in a task app to the work package (see *Two-way due dates*) |
+| `SYNC_COMMENTS` | `off` | Show other people's comments in the task notes: `latest` or `count` (see *Comments in the notes*) |
 | `SYNC_CHILDREN` | `false` | Show child work packages as steps of their parent's task (see *Child work packages as steps*) |
 | `LOG_TASK_TITLES` | `true` (`false` in the GitHub Action) | Print work package titles in the log, and names in `check` |
 | `MAX_REMOVALS` | `10` | Safety brake: most work packages whose tasks one run may remove |
@@ -369,6 +371,31 @@ Habitica difficulty, so finishing it is worth more and it stands out in your lis
 
 Habitica also turns a To-Do redder on its own the longer it stays undone. This comes on top
 of that.
+
+### Comments in the notes
+
+With `SYNC_COMMENTS` set, the end of each task's notes shows what other people wrote on the
+work package, so you see it in Habitica or Google Tasks without opening OpenProject:
+
+```
+--- Comments · checked 2026-12-22T08:00:00Z ---
+Sam Roe, 2026-12-21: Can you check the logo on the landing page?
+(2 earlier comments in OpenProject)
+```
+
+- `latest`: the newest comment by someone else (who, which day, the first 300 characters).
+- `count`: just a line such as `2 comments from others since your last comment.`
+- **Only other people's comments.** Your own are skipped, and so are the comments
+  task-connect writes ("Completed in Habitica (synced by task-connect).").
+- **Leave the `--- Comments` line as it is.** The time in it is when the work package last
+  changed, as of the last check. A work package that hasn't changed since isn't asked for
+  its comments again, so this costs one OpenProject request per run only for work packages
+  that changed (a new comment changes the work package), plus one per run to read your
+  own user.
+- If reading the comments fails, the run logs a warning and keeps the notes as they were.
+- **Comment text is never written to the log**, even with `LOG_TASK_TITLES=true`. Only
+  the number of comments is.
+- Turning it off again removes the section on the next run.
 
 ### Child work packages as steps
 
