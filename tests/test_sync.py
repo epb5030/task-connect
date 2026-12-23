@@ -49,6 +49,19 @@ class FakeOpenProject:
         self.lookups.append(wp_id)
         return self.all_wps.get(wp_id)
 
+    activities: dict = {}
+    activity_reads: list = []
+    fail_activities = False
+
+    def me(self):
+        return {"name": "Me", "_links": {"self": {"href": "/api/v3/users/1"}}}
+
+    def list_comment_activities(self, wp_id):
+        self.activity_reads = [*self.activity_reads, wp_id]
+        if self.fail_activities:
+            raise ApiError("OpenProject", 500, "boom")
+        return list(self.activities.get(wp_id, []))
+
     fail_children = False
 
     def children_of(self, parent_ids):
@@ -610,7 +623,6 @@ def test_sign_in_failing_mid_run_is_reported_once_and_skips_the_rest(cfg):
     assert result.created[HAB] == [5, 6, 7]
 
 
-
 # ------------------------------------------------------- in-progress status
 def progress(cfg):
     return replace(cfg, openproject_in_progress_status="In progress")
@@ -919,7 +931,6 @@ def test_started_and_due_date_moved_in_the_same_run(cfg):
     assert not result.errors
 
 
-
 # ------------------------------------------------------ children as steps
 def kids(cfg):
     return replace(cfg, sync_children=True)
@@ -1114,7 +1125,6 @@ def test_a_ticked_step_also_counts_as_started(cfg):
     assert op.status_changes == [(5, DOING, 3)]
 
 
-
 # ------------------------------------------------------------ overdue tasks
 from datetime import date  # noqa: E402
 
@@ -1172,6 +1182,11 @@ def test_the_next_day_it_turns_overdue(cfg):
     assert hab.updated == [("new-1", {"priority": 2.0})]
 
 
+def test_malformed_due_date_keeps_the_normal_difficulty(cfg):
+    target = HabiticaTarget(FakeHabitica(), overdue_difficulty=("set", 2.0), today=lambda: TODAY)
+    assert target.difficulty(wp(5, due_date="soon")) == 1
+
+
 def test_overdue_difficulty_steps_and_caps():
     assert overdue_difficulty(0.1, ("up", 1)) == 1.0
     assert overdue_difficulty(1, ("up", 2)) == 2.0
@@ -1202,3 +1217,124 @@ def test_tz_decides_which_day_is_today(cfg, monkeypatch):
     for tz, expected in (("UTC", 1), ("Pacific/Auckland", 2)):
         hab = HabiticaTarget(FakeHabitica(), overdue_difficulty=("set", 2.0), tz=tz)
         assert hab.difficulty(w) == expected, tz
+
+
+# ---------------------------------------------------------- comments in notes
+from task_connect.openproject import Comment  # noqa: E402
+
+ME, JANE = "/api/v3/users/1", "/api/v3/users/2"
+
+
+def comment(text, when, user=JANE, name="Jane Doe"):
+    return Comment(text=text, created_at=when, user_href=user, user_name=name)
+
+
+def with_comments(cfg, mode="latest"):
+    return replace(cfg, sync_comments=mode)
+
+
+def notes_of(hab):
+    return next(iter(hab.tasks.values()))["notes"]
+
+
+def test_comments_are_off_unless_configured(cfg):
+    op = FakeOpenProject([wp(5)])
+    op.activities = {5: [comment("Hi", "2026-12-21T10:00:00Z")]}
+    hab = FakeHabitica()
+    run(cfg, op, hab)
+    assert "Comments" not in hab.created[0]["notes"] and op.activity_reads == []
+
+
+def test_latest_comment_by_someone_else_is_shown_under_the_description(cfg):
+    w = replace(wp(5, description="Details"), updated_at="2026-12-22T08:00:00Z")
+    op = FakeOpenProject([w])
+    op.activities = {5: [
+        comment("First  question\nwith lines", "2026-12-20T10:00:00Z"),
+        comment("My reply", "2026-12-20T11:00:00Z", user=ME, name="Me"),
+        comment("Completed in Habitica (synced by task-connect).", "2026-12-20T12:00:00Z", user="/api/v3/users/9"),
+        comment("Can you check the logo?", "2026-12-21T09:30:00Z", user="/api/v3/users/3", name="Sam Roe"),
+    ]}
+    hab, goo = FakeHabitica(), FakeGoogle()
+    run(with_comments(cfg), op, hab, goo)
+    expected_tail = ("Details\n\n--- Comments · checked 2026-12-22T08:00:00Z ---\n"
+                     "Sam Roe, 2026-12-21: Can you check the logo?\n(1 earlier comment in OpenProject)")
+    assert hab.created[0]["notes"].endswith(expected_tail)
+    assert goo.inserted[0]["notes"].endswith(expected_tail)
+    assert goo.inserted[0]["notes"].startswith("OpenProject #5 · Demo\n")
+    assert op.activity_reads == [5]  # once for both apps
+
+
+def test_unchanged_work_package_makes_no_activity_request(cfg):
+    w = replace(wp(5), updated_at="2026-12-22T08:00:00Z")
+    op = FakeOpenProject([w])
+    op.activities = {5: [comment("Hello", "2026-12-21T09:30:00Z")]}
+    hab = FakeHabitica()
+    run(with_comments(cfg), op, hab)
+    run(with_comments(cfg), op, hab)
+    assert op.activity_reads == [5] and hab.updated == []
+    op.activities = {5: [*op.activities[5], comment("New one", "2026-12-22T09:00:00Z")]}
+    w.updated_at = "2026-12-22T09:00:01Z"  # a comment updates the work package
+    run(with_comments(cfg), op, hab)
+    assert op.activity_reads == [5, 5]
+    assert "Jane Doe, 2026-12-22: New one\n(1 earlier comment in OpenProject)" in notes_of(hab)
+    assert [list(f) for _, f in hab.updated] == [["notes"]]
+
+
+def test_no_comments_from_others_yet(cfg):
+    op = FakeOpenProject([replace(wp(5), updated_at="2026-12-22T08:00:00Z")])
+    op.activities = {5: [comment("Note to self", "2026-12-21T09:30:00Z", user=ME)]}
+    hab = FakeHabitica()
+    run(with_comments(cfg), op, hab)
+    assert hab.created[0]["notes"].endswith("---\nNo comments from others yet.")
+
+
+def test_long_comments_are_cut(cfg):
+    op = FakeOpenProject([replace(wp(5), updated_at="t1")])
+    op.activities = {5: [comment("x" * 500, "2026-12-21T09:30:00Z")]}
+    hab = FakeHabitica()
+    run(with_comments(cfg), op, hab)
+    last = hab.created[0]["notes"].splitlines()[-1]
+    assert last == "Jane Doe, 2026-12-21: " + "x" * 300 + "…"
+
+
+def test_count_counts_comments_since_your_last_reply(cfg):
+    op = FakeOpenProject([replace(wp(5), updated_at="t1"), replace(wp(6), updated_at="t1")])
+    op.activities = {
+        5: [comment("a", "2026-12-20T10:00:00Z"), comment("reply", "2026-12-20T11:00:00Z", user=ME),
+            comment("b", "2026-12-21T10:00:00Z"), comment("c", "2026-12-21T11:00:00Z")],
+        6: [comment("only one", "2026-12-21T10:00:00Z")],
+    }
+    hab = FakeHabitica()
+    run(with_comments(cfg, "count"), op, hab)
+    tails = [c["notes"].splitlines()[-1] for c in hab.created]
+    assert tails == ["2 comments from others since your last comment.", "1 comment from others so far."]
+
+
+def test_failed_comment_read_keeps_the_notes(cfg):
+    w = replace(wp(5), updated_at="t1")
+    op = FakeOpenProject([w])
+    op.activities = {5: [comment("Hello", "2026-12-21T09:30:00Z")]}
+    hab = FakeHabitica()
+    run(with_comments(cfg), op, hab)
+    w.updated_at = "t2"
+    op.fail_activities = True
+    result = run(with_comments(cfg), op, hab)
+    assert "Jane Doe, 2026-12-21: Hello" in notes_of(hab) and hab.updated == []
+    assert not result.errors  # a warning only: the rest of the sync goes on
+
+
+def test_turning_comments_off_removes_the_section(cfg):
+    op = FakeOpenProject([replace(wp(5), updated_at="t1")])
+    op.activities = {5: [comment("Hello", "2026-12-21T09:30:00Z")]}
+    hab = FakeHabitica()
+    run(with_comments(cfg), op, hab)
+    run(cfg, op, hab)
+    assert "Comments" not in notes_of(hab)
+
+
+def test_comment_text_is_never_logged(cfg, caplog):
+    caplog.set_level("DEBUG")
+    op = FakeOpenProject([replace(wp(5), updated_at="t1")])
+    op.activities = {5: [comment("SECRET-PLAN", "2026-12-21T09:30:00Z", name="Jane Doe")]}
+    run(with_comments(cfg), op, FakeHabitica(), FakeGoogle())
+    assert "SECRET-PLAN" not in caplog.text and "Jane" not in caplog.text

@@ -67,7 +67,46 @@ def task_fields(wp: WorkPackage, mark_due: bool = False) -> TaskFields:
         if len(description) > MAX_NOTES_DESCRIPTION:
             description = description[:MAX_NOTES_DESCRIPTION].rstrip() + "…"
         notes += f"\n\n{description}"
+    if wp.comments_section:
+        notes += f"\n\n{wp.comments_section}"  # always last: see comments_section()
     return TaskFields(title=wp.subject, notes=notes, due=wp.due_date, priority=wp.priority)
+
+
+# SYNC_COMMENTS: the last part of the notes, from this line on. The time is the work
+# package's updatedAt when its comments were read, so an unchanged one isn't read again.
+_COMMENTS_RE = re.compile(r"^--- Comments · checked (\S+) ---$", re.M)
+MAX_COMMENT = 300
+
+
+def comments_section(notes: str | None) -> tuple[str | None, str | None]:
+    """The comments part of the notes and its checked time, or (None, None)."""
+    m = _COMMENTS_RE.search(notes or "")
+    if not m:
+        return None, None
+    return (notes or "")[m.start():].rstrip(), m.group(1)
+
+
+def render_comments(mode: str, checked: str, comments: list, since_reply: bool = False) -> str:
+    """The comments part of the notes, from the comments of other people (oldest first).
+
+    For "count", comments are those since your own last comment (since_reply=True)."""
+    lines = [f"--- Comments · checked {checked} ---"]
+    if mode == "latest":
+        if comments:
+            c = comments[-1]
+            text = " ".join(c.text.split())
+            if len(text) > MAX_COMMENT:
+                text = text[:MAX_COMMENT].rstrip() + "…"
+            lines.append(f"{c.user_name}, {c.created_at[:10]}: {text}")
+            if len(comments) > 1:
+                lines.append(f"({len(comments) - 1} earlier comment{'s' if len(comments) > 2 else ''} in OpenProject)")
+        else:
+            lines.append("No comments from others yet.")
+    else:  # count
+        n = len(comments)
+        since = "since your last comment" if since_reply else "so far"
+        lines.append(f"{n or 'No'} comment{'' if n == 1 else 's'} from others {since}.")
+    return "\n".join(lines)
 
 
 def synced_due(notes: str | None):
@@ -93,6 +132,9 @@ class Target:
     def task_synced_due(self, task: dict):
         """See synced_due()."""
         return synced_due(task.get("notes"))
+
+    def task_notes(self, task: dict) -> str:
+        return task.get("notes") or ""
 
     def linked_tasks(self) -> tuple[dict[int, dict], dict[int, dict]]:
         """Linked tasks by work package id: (open tasks, completed tasks)."""
