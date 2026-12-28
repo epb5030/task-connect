@@ -71,6 +71,7 @@ class Config:
     # OVERDUE_DIFFICULTY: ("set", difficulty) or ("up", steps); None = off
     overdue_difficulty: tuple | None = None
     timezone: str = "UTC"  # TZ: decides which day is "today" for overdue tasks
+    sync_comments: str = "off"  # SYNC_COMMENTS: off, latest or count
     # Safety brake (see sync.py)
     max_removals: int = 10
     max_removal_percent: float = 30
@@ -142,6 +143,10 @@ class Config:
                     f"TZ={timezone!r} is not a known time zone; use a name such as Europe/Berlin"
                 ) from e
 
+        sync_comments = _env("SYNC_COMMENTS", "off").strip().lower()
+        if sync_comments not in ("off", "latest", "count"):
+            raise ConfigError(f"SYNC_COMMENTS={sync_comments!r}: use off, latest or count")
+
         return cls(
             openproject_url=_env("OPENPROJECT_URL").rstrip("/"),
             openproject_api_key=_env("OPENPROJECT_API_KEY"),
@@ -165,6 +170,7 @@ class Config:
             sync_children=_bool(_env("SYNC_CHILDREN", "false")),
             overdue_difficulty=overdue,
             timezone=timezone,
+            sync_comments=sync_comments,
             max_removals=max_removals,
             max_removal_percent=max_removal_percent,
         )

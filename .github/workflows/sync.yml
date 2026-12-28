@@ -78,7 +78,7 @@ jobs:
                       OPENPROJECT_PROJECT OPENPROJECT_FILTERS OPENPROJECT_DONE_STATUS LOG_TASK_TITLES \
                       OPENPROJECT_IN_PROGRESS_STATUS \
                       MAX_REMOVALS MAX_REMOVAL_PERCENT TWO_WAY_DUE_DATES SYNC_CHILDREN \
-                      OVERDUE_DIFFICULTY TZ; do
+                      OVERDUE_DIFFICULTY TZ SYNC_COMMENTS; do
             value=$(jq -r --arg n "$name" \
               '[.fields[]? | select(.label == $n) | .value // empty] | first // empty' <<<"$item_json")
             case "$value" in ""|LEAVE_*) continue ;; esac

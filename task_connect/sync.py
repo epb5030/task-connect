@@ -24,6 +24,9 @@ With ``SYNC_CHILDREN``, the children of a synced work package are steps of its t
 (Habitica checklist items, Google subtasks) instead of tasks of their own; ticking a
 step closes the child, and closing the child ticks the step (see ``_sync_steps``).
 
+With ``SYNC_COMMENTS`` (latest or count), other people's comments on the work package
+are summed up in the last part of the task notes (see ``_load_comments``).
+
 How each target stores the link is described in ``targets.py``.
 
 Safety brake: before anything is written, the run works out which tasks it would
@@ -44,7 +47,7 @@ from dataclasses import dataclass, field
 from .config import Config
 from .http import ApiError, SignInError
 from .openproject import OpenProjectClient, WorkPackage
-from .targets import NO_MARKER, Target
+from .targets import NO_MARKER, Target, comments_section, render_comments
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +113,7 @@ class Syncer:
         self._step_parent: dict[int, int] = {}
         self._closed_children: dict[int, list[WorkPackage]] = {}  # parent id -> closed children
         self._children_known = False  # False: leave steps alone this run
+        self._me_href: str | None = None  # SYNC_COMMENTS: your OpenProject user
 
     def _label(self, wp: WorkPackage) -> str:
         return f"#{wp.id} {wp.subject!r}" if self.cfg.log_task_titles else f"#{wp.id}"
@@ -156,8 +160,19 @@ class Syncer:
                     "check OPENPROJECT_IN_PROGRESS_STATUS",
                 )
 
+        comments_on = self.cfg.sync_comments != "off"
+        if comments_on:
+            try:
+                self._me_href = ((self.op.me().get("_links") or {}).get("self") or {}).get("href")
+            except ApiError as e:
+                self._error(result, f"OpenProject: could not read your user, comments not synced: {e}")
+                comments_on = False
+
         for wp in open_wps:
             done_in = {t.name: completed[t.name][wp.id] for t in usable if wp.id in completed[t.name]}
+            wp.comments_section = None
+            if comments_on and not done_in:
+                self._load_comments(wp, usable, active)
             if not done_in and self._in_progress is not None:
                 self._mark_started(wp, usable, active, result)
             if not done_in and self.cfg.two_way_due_dates:
@@ -188,6 +203,43 @@ class Syncer:
                     self._item_error(t, wp_id, e, result)
 
         return result
+
+    # -- comments in the notes -----------------------------------------
+    def _load_comments(self, wp: WorkPackage, usable: list[Target], active) -> None:
+        """Set wp.comments_section, reading the comments only if the work package changed.
+
+        The section records the work package's updatedAt from when it was written. If a
+        linked task holds a section with the current updatedAt, it is reused as it is.
+        Comment text is never logged.
+        """
+        current = None
+        for t in usable:
+            task = active[t.name].get(wp.id)
+            if task is None or t.name in self._signed_out:
+                continue
+            section, checked = comments_section(t.task_notes(task))
+            if section and wp.updated_at and checked == wp.updated_at:
+                wp.comments_section = section  # unchanged since: no request
+                return
+            current = current or section
+        try:
+            comments = self.op.list_comment_activities(wp.id)
+        except ApiError as e:
+            log.warning("Could not read the comments of #%d, keeping the notes as they are: %s", wp.id, e)
+            wp.comments_section = current
+            return
+        others = [c for c in comments
+                  if c.user_href != self._me_href and not c.text.rstrip().endswith(SYNC_SIGNATURE)]
+        since_reply = False
+        if self.cfg.sync_comments == "count":
+            mine = [i for i, c in enumerate(comments) if c.user_href == self._me_href]
+            if mine:
+                since_reply = True
+                last = comments[mine[-1]]
+                others = [c for c in others if c.created_at > last.created_at]
+        wp.comments_section = render_comments(
+            self.cfg.sync_comments, wp.updated_at or "?", others, since_reply)
+        log.info("#%d: %d comment(s) from others", wp.id, len(others))
 
     # -- children as steps ---------------------------------------------
     def _load_children(self, open_wps: list[WorkPackage], result: SyncResult) -> list[WorkPackage]:

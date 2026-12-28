@@ -252,6 +252,7 @@ ALL_KEYS = [
     "OPENPROJECT_PROJECT", "OPENPROJECT_FILTERS", "MAX_REMOVALS", "MAX_REMOVAL_PERCENT",
     "OPENPROJECT_IN_PROGRESS_STATUS",
     "TWO_WAY_DUE_DATES", "SYNC_CHILDREN", "OVERDUE_DIFFICULTY", "TZ",
+    "SYNC_COMMENTS",
 ]
 
 
@@ -359,7 +360,6 @@ def test_two_way_due_dates_setting(monkeypatch):
     assert Config.from_env().two_way_due_dates is True
 
 
-
 def test_openproject_children_of_reads_all_statuses_and_the_parent():
     child = wp_json(51)
     child["_links"]["parent"] = {"href": "/api/v3/work_packages/5", "title": "Release"}
@@ -413,7 +413,6 @@ def test_sync_children_setting(monkeypatch):
     assert Config.from_env().sync_children is True
 
 
-
 @pytest.mark.parametrize("value, expected", [
     ("", None), ("2", ("set", 2.0)), ("1.5", ("set", 1.5)), ("Hard", ("set", 2.0)),
     ("trivial", ("set", 0.1)), ("+1", ("up", 1)), ("+3", ("up", 3)),
@@ -443,3 +442,33 @@ def test_tz_is_checked_only_when_overdue_is_on(monkeypatch):
         Config.from_env()
     set_env(monkeypatch, {**base, "OVERDUE_DIFFICULTY": "+1", "TZ": "Europe/Berlin"})
     assert Config.from_env().timezone == "Europe/Berlin"
+
+
+def test_openproject_comment_activities_skip_changes_without_a_comment():
+    session = FakeSession([FakeResponse(body={"_embedded": {"elements": [
+        {"comment": {"raw": ""}, "createdAt": "2026-12-20T10:00:00Z"},
+        {"comment": {"raw": " Looks good "}, "createdAt": "2026-12-21T10:00:00Z",
+         "_links": {"user": {"href": "/api/v3/users/2", "title": "Jane Doe"}}},
+    ]}})])
+    op = OpenProjectClient("https://op.example", "k", session=session)
+    [c] = op.list_comment_activities(9)
+    assert (c.text, c.created_at, c.user_href, c.user_name) == (
+        "Looks good", "2026-12-21T10:00:00Z", "/api/v3/users/2", "Jane Doe")
+    assert session.calls[0][1] == "https://op.example/api/v3/work_packages/9/activities"
+    parsed = OpenProjectClient("https://op", "k", session=FakeSession([]))._parse(
+        {**wp_json(1), "updatedAt": "2026-12-22T08:00:00Z"})
+    assert parsed.updated_at == "2026-12-22T08:00:00Z"
+
+
+@pytest.mark.parametrize("value, expected", [("", "off"), ("latest", "latest"), ("COUNT", "count")])
+def test_sync_comments_setting(monkeypatch, value, expected):
+    set_env(monkeypatch, {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+                          "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t", "SYNC_COMMENTS": value})
+    assert Config.from_env().sync_comments == expected
+
+
+def test_sync_comments_rejects_other_values(monkeypatch):
+    set_env(monkeypatch, {"OPENPROJECT_URL": "https://op", "OPENPROJECT_API_KEY": "k",
+                          "HABITICA_USER_ID": "u", "HABITICA_API_TOKEN": "t", "SYNC_COMMENTS": "all"})
+    with pytest.raises(ConfigError, match="SYNC_COMMENTS"):
+        Config.from_env()

@@ -11,6 +11,14 @@ from .http import ApiError, SignInError, request_with_retry
 
 
 @dataclass
+class Comment:
+    text: str
+    created_at: str
+    user_href: str | None
+    user_name: str
+
+
+@dataclass
 class WorkPackage:
     id: int
     subject: str
@@ -23,6 +31,9 @@ class WorkPackage:
     lock_version: int
     url: str
     parent_id: int | None = None
+    updated_at: str | None = None
+    # SYNC_COMMENTS: the comments part of the task notes; filled in by the sync.
+    comments_section: str | None = None
     # Child work packages shown as steps (SYNC_CHILDREN); filled in by the sync.
     children: list["WorkPackage"] = field(default_factory=list)
 
@@ -132,6 +143,19 @@ class OpenProjectClient:
         items = data.get("_embedded", {}).get("elements", [])
         return [((a.get("comment") or {}).get("raw") or "") for a in items]
 
+    def list_comment_activities(self, wp_id: int) -> list[Comment]:
+        """The work package's comments with author and time, oldest first."""
+        data = self._request("GET", f"/api/v3/work_packages/{wp_id}/activities") or {}
+        found = []
+        for a in data.get("_embedded", {}).get("elements", []):
+            text = ((a.get("comment") or {}).get("raw") or "").strip()
+            if not text:
+                continue  # a change without a comment
+            user = (a.get("_links") or {}).get("user") or {}
+            found.append(Comment(text=text, created_at=a.get("createdAt") or "",
+                                 user_href=user.get("href"), user_name=user.get("title") or "Someone"))
+        return found
+
     def set_due_date(self, wp: WorkPackage, due: str | None) -> None:
         """Set (or, with None, clear) the due date. Updates wp in place on success."""
         data = self._request(
@@ -165,6 +189,7 @@ class OpenProjectClient:
             lock_version=int(data.get("lockVersion", 0)),
             url=f"{self.base_url}/work_packages/{data['id']}",
             parent_id=_id_from_href((links.get("parent") or {}).get("href")),
+            updated_at=data.get("updatedAt"),
         )
 
 
