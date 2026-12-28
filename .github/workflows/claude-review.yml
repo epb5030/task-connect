@@ -53,11 +53,11 @@ jobs:
         if: hashFiles('package-lock.json', '*/package-lock.json') != ''
         with:
           node-version: 22
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         if: hashFiles('requirements*.txt', '*/requirements*.txt') != '' && hashFiles('uv.lock') == ''
         with:
           python-version: "3.12"
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: hashFiles('go.mod') != ''
         with:
           go-version-file: go.mod
