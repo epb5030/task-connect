@@ -12,7 +12,7 @@ FROM docker.io/astral/uv:0.14@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed
 FROM docker.io/1password/op:2@sha256:c10e5bcacebcfe076103a1346db6844b40951ddefb6c9c74b0f54ef7c0892a53 AS op-cli
 
 # ---------------------------------------------------------------- build
-FROM docker.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS build
+FROM docker.io/library/python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS build
 COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -27,7 +27,7 @@ COPY task_connect ./task_connect
 RUN uv sync --locked --no-dev --no-editable
 
 # ---------------------------------------------------------------- runtime
-FROM docker.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS base
+FROM docker.io/library/python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS base
 RUN groupadd --system --gid 10001 taskconnect \
  && useradd --system --uid 10001 --gid taskconnect --create-home --home-dir /home/taskconnect taskconnect \
  && mkdir /data && chown taskconnect:taskconnect /data
